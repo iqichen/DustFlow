@@ -1,6 +1,6 @@
-# DustFlow 1.0.1
+# DustFlow 1.1.0
 
-在 12 GB 或 16 GB 显存的 Windows 电脑上，通过 Qwen Code Desktop 使用本地 Qwen 模型。1.0 提供 Qwen4 35B 的单模型管线，实测设备为 RTX 5070 Ti Laptop 12 GB、32 GB 内存。16 GB 待实机验证，27B 暂缓。具体的显存预留、CPU 线程和功耗策略留给本机部署时调优。
+在 12 GB 或 16 GB 显存的 Windows 电脑上，通过 Qwen Code Desktop 使用本地 Qwen 模型。1.1 提供 Qwen4 35B 的单模型管线，实测设备为 RTX 5070 Ti Laptop 12 GB、32 GB 内存。16 GB 待实机验证，27B 暂缓。具体的显存预留、CPU 线程和功耗策略留给本机部署时调优。
 
 Qwen Code Desktop → DustFlow（仅本机）→ llama.cpp。客户端和模型负责工具、思考和任务结束判断。DustFlow 原样转发请求和流式输出，管理启动、单槽排队、缓存复用和空闲卸载。默认示例使用 64K 上下文、Q8 KV、MTP 2 和高思考档。DustFlow 不改写提示词，不裁剪聊天记录。客户端仍可能在长会话中自行压缩。
 
@@ -24,6 +24,21 @@ Qwen Code Desktop → DustFlow（仅本机）→ llama.cpp。客户端和模型�
 - status 的 state 可能为 stopped、starting、ready、sleeping 或 unavailable。查询成功不代表已就绪。managed=false 且端口有服务时，请先手动退出旧实例，避免误停其他程序。doctor 检查本地配置、依赖导入、权重文件头和运行库路径，并返回 service 状态。它不会加载模型或验证显存容量。
 - benchmark 使用当前模型做一次短问答，返回 first_visible_s、total_s、timings 和 preview，会唤醒模型并改变缓存。仅在空闲时显式调用。自定义配置请在每条命令上都传 --config 和相同文件路径。
 
+## 1.1 模型目录
+
+示例假定项目在 `projects/DustFlow`，权重在与 `projects` 同级的 `model`。每款模型一个目录，同一模型的不同量化、分片和视觉投影文件放在一起。配置显式指定权重文件，避免误选同目录下的其他版本。升级时保留已有 local.json，若移动过模型，请更新 path 后运行 check。
+
+~~~text
+model/
+  Qwen4-35B-A3B/
+    Qwen4-35B-A3B-abliterated-UD-Q3_K_XL-00001-of-00002.gguf
+    Qwen4-35B-A3B-abliterated-UD-Q3_K_XL-00002-of-00002.gguf
+projects/
+  DustFlow/
+    local.json
+    runtime/
+~~~
+
 ## 启动
 
 1. 本机使用 Windows、Python 3.12 和 [Windows CUDA b13171](https://github.com/ggml-org/llama.cpp/releases/tag/b13171)。将 llama-server 和配套动态库放在 runtime/ 下。在项目根目录执行一次 `python -m venv .venv` 和 `.\.venv\Scripts\python.exe -m pip install -r requirements.txt`。启动器会使用此环境。
@@ -36,7 +51,7 @@ python dustflow.py check
 python dustflow.py serve
 ~~~
 
-看到 DustFlow 1.0.1 ready 后即可使用。网关启动后收到的推理请求会等待后端就绪。用 Stop.cmd 或 `python dustflow.py stop` 通知当前 Windows 会话中配置端口对应的 1.0 实例退出，等待当前推理和待保存的快照完成。使用自定义配置启动时，停止也要指定相同的 `--config`。Ctrl+C 可中断服务，可能丢失待保存进度。
+看到 DustFlow 1.1.0 ready 后即可使用。网关启动后收到的推理请求会等待后端就绪。用 Stop.cmd 或 `python dustflow.py stop` 通知当前 Windows 会话中配置端口对应的 1.x 实例退出，等待当前推理和待保存的快照完成。使用自定义配置启动时，停止也要指定相同的 `--config`。Ctrl+C 可中断服务，可能丢失待保存进度。
 
 服务连续空闲 15 分钟后自动卸载模型，进程和本机地址保留。下次推理请求会触发重新加载，首段正文需要额外等待。客户端仍需发送对话历史。运行库需支持 `--sleep-idle-seconds` 和 `--slot-save-path`。连接启动器显示的地址，后端日志中的随机端口供内部使用。
 

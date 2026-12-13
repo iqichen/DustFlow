@@ -10,7 +10,7 @@ import socket
 import subprocess
 import sys
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 ROOT = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
 IDLE_SECONDS = 15 * 60

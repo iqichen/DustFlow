@@ -3,7 +3,7 @@
   "port": 1260,
   "models": {
     "qwen4-35b": {
-      "path": "models/Qwen4-35B-A3B-abliterated-UD-Q3_K_XL-00001-of-00002.gguf",
+      "path": "../../model/Qwen4-35B-A3B/Qwen4-35B-A3B-abliterated-UD-Q3_K_XL-00001-of-00002.gguf",
       "options": {
         "context": 65536,
         "kv": "q8_0",
