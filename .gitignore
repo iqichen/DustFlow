@@ -1,0 +1,8 @@
+runs/
+__pycache__/
+local.json
+runtime/
+models/
+*.gguf
+*.part
+.venv/
