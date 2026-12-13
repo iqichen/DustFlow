@@ -10,18 +10,31 @@ import socket
 import subprocess
 import sys
 
-VERSION = "1.1.0"
+VERSION = "1.3.0"
 ROOT = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
-IDLE_SECONDS = 15 * 60
+DEFAULT_IDLE_MINUTES = 30
+IDLE_SECONDS = DEFAULT_IDLE_MINUTES * 60
+LOGS_DIR = ROOT / "logs"
+DEFAULTS = {"idle_minutes": DEFAULT_IDLE_MINUTES, "disk_cache": True,
+            "cache_limit_mib": 4096, "prefix_checkpoint": "auto"}
 
 
 def load_config(path):
     if not path.is_file():
         raise FileNotFoundError(f"{path} missing. Copy example.json and set the model paths.")
     cfg = json.loads(path.read_text(encoding="utf-8-sig"))
-    if not isinstance(cfg, dict) or set(cfg) - {"models", "port", "default"}:
-        raise ValueError("expected default, models and optional port")
+    if not isinstance(cfg, dict) or set(cfg) - {"models", "port", "default"} - DEFAULTS.keys():
+        raise ValueError("expected default, models and optional port/cache/idle settings")
+    cfg = {**DEFAULTS, **cfg}
+    for field, minimum in (("idle_minutes", 0), ("cache_limit_mib", 256)):
+        if type(cfg[field]) is not int or cfg[field] < minimum:
+            raise ValueError(f"{field} must be an integer >= {minimum}")
+    if type(cfg["disk_cache"]) is not bool:
+        raise ValueError("disk_cache must be a boolean")
+    prefix = cfg["prefix_checkpoint"]
+    if prefix != "auto" and (type(prefix) is not int or prefix < 0):
+        raise ValueError("prefix_checkpoint must be 'auto' or a non-negative integer")
     models = cfg.get("models")
     default = cfg.get("default")
     if not isinstance(models, dict) or not models or not isinstance(default, str) or default not in models:
@@ -58,7 +71,7 @@ def options(values):
             args.extend(["-ctk", value, "-ctv", value, "-fa", "on"])
         elif key == "reasoning" and value in ("on", "off", "auto"):
             args.extend(["--reasoning", value])
-        elif key == "effort" and value in ("minimal", "low", "medium", "high"):
+        elif key == "effort" and value in ("minimal", "low", "medium", "high", "xhigh"):
             args.extend(["--reasoning-effort", value])
         elif key in flags and type(value) is int and value >= (
             0 if key in ("cpu_moe", "cache_mib", "reasoning_budget") else 1
@@ -92,8 +105,9 @@ def check_model(path):
     return sum(p.stat().st_size for p in parts)
 
 
-def command(config, name=None):
-    cfg = load_config(config)
+def command(config, name=None, *, cfg=None):
+    if cfg is None:
+        cfg = load_config(config)
     name = name or cfg["default"]
     if name not in cfg["models"]:
         raise ValueError(f"unknown model {name}. Run dustflow.py list for available IDs.")
@@ -110,8 +124,10 @@ def command(config, name=None):
 
     cmd = [str(server), "-m", str(path.resolve()), "--alias", name,
            "--host", HOST, "--port", str(port), "--no-ui", "--no-mmproj",
-           "--cors-origins", f"http://{HOST}:{port}", "-np", "1", "--fit", "on",
-           "--sleep-idle-seconds", str(IDLE_SECONDS)]
+           "--cors-origins", f"http://{HOST}:{port}", "-np", "1", "--fit", "on"]
+    idle_s = cfg.get("idle_minutes", DEFAULT_IDLE_MINUTES) * 60
+    if idle_s > 0:
+        cmd.extend(["--sleep-idle-seconds", str(idle_s)])
     return port, cmd + options({"context": 8192, **profile.get("options", {})})
 
 
@@ -119,12 +135,50 @@ def checkpoint_value(value):
     return "auto" if value == "auto" else int(value)
 
 
+def service_summary(state):
+    parts = [state["state"]]
+    if state.get("server_version"):
+        parts.append("server=" + state["server_version"])
+    if state.get("model"):
+        parts.append(f'model={state["model"]} ({state["context"]:,} ctx)')
+    if state.get("busy"):
+        parts.append("busy")
+    elif state.get("idle_remaining_s") is not None:
+        parts.append(f'idle_in={state["idle_remaining_s"]}s')
+    if state.get("base_url"):
+        parts.append(state["base_url"])
+    lines = [" | ".join(parts)]
+    cache = state.get("cache")
+    if cache and cache.get("enabled"):
+        lines.append(f'disk_cache: {cache["entries"]} entries, {cache["size_mib"]} / {cache["limit_mib"]} MiB '
+                     f'(saves={cache["saves"]}, restores={cache["restores"]})')
+    elif cache:
+        lines.append("disk_cache: disabled")
+    return "\n".join(lines)
+
+
 def output(action, **data):
     result = dict(ok=True, version=VERSION, action=action, **data)
     if "--json" in sys.argv:
         print(json.dumps(result))
     else:
-        print(f"DustFlow {VERSION} | {action} | " + " | ".join(f"{k}={v}" for k,v in data.items()))
+        print(f"DustFlow {VERSION} | {action}")
+        if "state" in data:
+            print(service_summary(data))
+        elif action == "list":
+            print("default=" + data["default"] + " | models=" + ", ".join(data["models"]))
+        elif action in ("check", "doctor"):
+            disk = "on" if data["disk_cache"] else "off"
+            prefix = data["prefix"] if data["prefix"] != 0 else "off"
+            print(f'model={data["model"]} | context={data["context"]:,} | prefix={prefix} | disk_cache={disk}')
+            if action == "doctor":
+                print(f'python={data["python"]} | backend={data["backend"]}')
+                print(service_summary(data["service"]))
+            else:
+                print("command=" + data["command"])
+        elif action == "benchmark":
+            fields = ("model", "first_visible_s", "total_s", "tokens_per_second", "preview")
+            print(" | ".join(f"{key}={data[key]}" for key in fields if key in data))
     return 0
 
 
@@ -136,7 +190,7 @@ def main():
     parser.add_argument("action", nargs="?", default="serve", choices=["list", "check", "serve", "status", "stop", "start", "restart", "doctor", "benchmark"])
     parser.add_argument("model", nargs="?")
     parser.add_argument("--config", type=Path, default=ROOT / "local.json")
-    parser.add_argument("--prefix-checkpoint", type=checkpoint_value, default="auto", metavar="auto|N",
+    parser.add_argument("--prefix-checkpoint", type=checkpoint_value, default=None, metavar="auto|N",
                         help="reuse a shared Qwen text block on cold start (0 disables)")
     parser.add_argument("--no-disk-cache", action="store_true", help="use memory only for slot caching")
     args = parser.parse_args()
@@ -162,7 +216,11 @@ def main():
             metrics = probe(port, "Reply only with OK.", 256, quiet=True)
             return output(action, **metrics)
         return output(action, **state)
-    port, cmd = command(config, args.model)
+    cfg = load_config(config)
+    port, cmd = command(config, args.model, cfg=cfg)
+    if args.prefix_checkpoint is None:
+        args.prefix_checkpoint = cfg["prefix_checkpoint"]
+    args.no_disk_cache = args.no_disk_cache or not cfg["disk_cache"]
     if args.prefix_checkpoint not in ("auto", 0):
         context = int(cmd[cmd.index("-c") + 1])
         if not 512 <= args.prefix_checkpoint <= context - 512:
@@ -192,10 +250,12 @@ def main():
                               "before starting another instance.") from exc
             raise
     import asyncio
+    from diskcache import MIB
     from gateway import serve
     try:
-        return asyncio.run(serve(port, cmd, IDLE_SECONDS, prefix_checkpoint=args.prefix_checkpoint,
-                                 disk=not args.no_disk_cache))
+        return asyncio.run(serve(port, cmd, cfg["idle_minutes"] * 60,
+                                 prefix_checkpoint=args.prefix_checkpoint, disk=not args.no_disk_cache,
+                                 cache_limit=cfg["cache_limit_mib"] * MIB, log_dir=LOGS_DIR))
     except KeyboardInterrupt:
         return 0
 

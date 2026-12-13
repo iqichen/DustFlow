@@ -11,6 +11,26 @@ from urllib.request import build_opener, ProxyHandler
 import pywintypes
 import win32event
 
+from dustflow import LOGS_DIR, ROOT
+
+
+def rotate_log(directory, name):
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{name}.log"
+    if path.exists():
+        path.replace(directory / f"{name}.prev.log")
+    return path
+
+
+def log_tail(path):
+    try:
+        with path.open("rb") as stream:
+            stream.seek(max(0, stream.seek(0, 2) - 8192))
+            lines = stream.read().decode("utf-8", errors="replace").splitlines()
+        return next((line.strip()[-300:] for line in reversed(lines) if line.strip()), "")
+    except OSError:
+        return ""
+
 
 def event_name(port):
     return rf"Local\DustFlow-stop-{port}"
@@ -46,6 +66,18 @@ def inspect_service(port):
                 return dict(result, state="stopped")
     client = build_opener(ProxyHandler({}))
     try:
+        try:
+            with client.open(url + "/dustflow/status", timeout=2) as r:
+                status = json.load(r)
+            fields = ("state", "model", "context", "busy", "idle_remaining_s", "cache")
+            return {**result, "server_version": status["version"],
+                    **{key: status[key] for key in fields}}
+        except HTTPError as exc:
+            if exc.code != 404:
+                raise
+            exc.close()
+        except (KeyError, ValueError, TypeError):
+            pass  # Older gateways may return a generic response.
         with client.open(url + "/props", timeout=4) as r:
             result["server_version"] = r.headers.get("X-DustFlow-Version")
             props = json.load(r)
@@ -82,23 +114,33 @@ def start(port, config, model, args):
     state = inspect_service(port)
     child = None
     if state["state"] == "stopped":
-        command = [sys.executable, "-u", os.path.join(os.path.dirname(__file__), "dustflow.py"),
-                   "serve", model, "--config", str(config),
-                   "--prefix-checkpoint", str(args.prefix_checkpoint)]
+        command = [sys.executable, "-u", str(ROOT / "dustflow.py"),
+                   "serve", model, "--config", str(config)]
+        if args.prefix_checkpoint is not None:
+            command.extend(["--prefix-checkpoint", str(args.prefix_checkpoint)])
         if args.no_disk_cache:
             command.append("--no-disk-cache")
-        child = subprocess.Popen(command, creationflags=subprocess.CREATE_NO_WINDOW,
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with rotate_log(LOGS_DIR, "dustflow").open("wb") as log:
+            child = subprocess.Popen(command, creationflags=subprocess.CREATE_NO_WINDOW,
+                                     stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                     env={**os.environ, "PYTHONIOENCODING": "utf-8"})
     elif not state["managed"]:
         raise RuntimeError(f"Port {port} is occupied by an unmanaged service. Close it before starting.")
+    if not getattr(args, "json", False) and state["state"] in ("stopped", "starting"):
+        print("Starting DustFlow...", flush=True)
     while True:
         if child and child.poll() is not None:
-            raise RuntimeError(f"Startup failed ({child.returncode}). Run serve in the foreground for details.")
+            details = []
+            for name in ("dustflow.log", "backend.log"):
+                line = log_tail(LOGS_DIR / name)
+                if line:
+                    details.append(f"{name}: {line}")
+            raise RuntimeError("\n".join([f"Startup failed (exit {child.returncode})", *details]))
         state = inspect_service(port)
         if state["state"] in ("ready", "sleeping"):
             if not state["managed"] or not state["server_version"] or state["model"] != model:
                 raise RuntimeError(f"Port {port} serves another instance or model.")
             return dict(state, changed=child is not None)
         if time.monotonic() >= deadline:
-            raise TimeoutError("Startup still pending. Check status before retrying.")
+            raise TimeoutError("Startup still pending. Check status and logs/ before retrying.")
         time.sleep(.3)

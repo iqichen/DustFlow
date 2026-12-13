@@ -15,6 +15,7 @@ class LauncherTests(unittest.TestCase):
         self.cfg = {"default": "a", "models": {
             "a": {"path": "a.gguf", "options": {"context": 65536, "kv": "q8_0"}},
             "b": {"path": "b.gguf"}}}
+        self.config.write_text(json.dumps(self.cfg))
         for name in ("a", "b"):
             (self.root / f"{name}.gguf").write_bytes(b"GGUF")
 
@@ -31,7 +32,7 @@ class LauncherTests(unittest.TestCase):
 
     def test_busy_port_does_not_launch_backend(self):
         import errno
-        with patch("sys.argv", ["dustflow.py"]), patch("dustflow.command", return_value=(1260, [])), \
+        with patch("sys.argv", ["dustflow.py", "--config", str(self.config)]), patch("dustflow.command", return_value=(1260, [])), \
                 patch("dustflow.socket.socket") as sock:
             sock.return_value.__enter__.return_value.bind.side_effect = OSError(errno.EADDRINUSE, "busy")
             with self.assertRaisesRegex(OSError, "1260/health"):
@@ -41,7 +42,7 @@ class LauncherTests(unittest.TestCase):
         cfg = dustflow.load_config(dustflow.ROOT / "example.json")
         opts = cfg["models"][cfg["default"]]["options"]
         self.assertEqual((opts["context"], opts["kv"], opts["reasoning"], opts["mtp_tokens"]),
-                         (65536, "q8_0", "on", 2))
+                         (98304, "q8_0", "on", 2))
         self.assertNotIn("effort", opts)
         desktop = json.loads((dustflow.ROOT / "qwen.example.json").read_text(encoding="utf8"))
         provider = desktop["modelProviders"]["openai"][0]
@@ -53,7 +54,7 @@ class LauncherTests(unittest.TestCase):
     def test_checkpoint_cli(self):
         self.assertEqual(dustflow.checkpoint_value("auto"), "auto")
         self.assertEqual(dustflow.checkpoint_value("0"), 0)
-        with patch("sys.argv", ["dustflow.py", "check", "--prefix-checkpoint", "4096"]), \
+        with patch("sys.argv", ["dustflow.py", "check", "--config", str(self.config), "--prefix-checkpoint", "4096"]), \
                 patch("dustflow.command", return_value=(1260, ["-c", "4096"])), \
                 patch("sys.stderr"):
             with self.assertRaises(SystemExit):
@@ -109,7 +110,41 @@ class LauncherTests(unittest.TestCase):
         for name in self.cfg["models"]:
             _, cmd = self.run_command(name)
             self.assertEqual(cmd.count("--sleep-idle-seconds"), 1)
-            self.assertEqual(cmd[cmd.index("--sleep-idle-seconds") + 1], "900")
+            self.assertEqual(cmd[cmd.index("--sleep-idle-seconds") + 1], "1800")
+
+    def test_idle_disabled_and_xhigh(self):
+        self.cfg["idle_minutes"] = 0
+        self.cfg["models"]["a"]["options"]["effort"] = "xhigh"
+        _, cmd = self.run_command()
+        self.assertNotIn("--sleep-idle-seconds", cmd)
+        self.assertEqual(cmd[cmd.index("--reasoning-effort")+1], "xhigh")
+
+    def test_config_defaults_and_invalid_values(self):
+        cfg = dustflow.load_config(self.config)
+        self.assertEqual((cfg["idle_minutes"], cfg["disk_cache"], cfg["cache_limit_mib"],
+                          cfg["prefix_checkpoint"]), (30, True, 4096, "auto"))
+        for field, values in {"idle_minutes": [-1, True, 1.5], "cache_limit_mib": [255, 512.0],
+                              "disk_cache": [0, "yes"], "prefix_checkpoint": [-1, False, "512"],
+                              "other": [1]}.items():
+            for value in values:
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    self.config.write_text(json.dumps({**self.cfg, field: value}))
+                    dustflow.load_config(self.config)
+
+    def test_serve_config_and_cli_overrides(self):
+        from diskcache import MIB
+        for disk, flags, expected, prefix in (
+            (False, [], False, 512), (True, [], True, 512),
+            (True, ["--no-disk-cache", "--prefix-checkpoint", "0"], False, 0)
+        ):
+            self.cfg.update(idle_minutes=2, prefix_checkpoint=512, disk_cache=disk, cache_limit_mib=256)
+            self.config.write_text(json.dumps(self.cfg))
+            with patch("sys.argv", ["dustflow.py", "serve", "--config", str(self.config), *flags]), \
+                    patch("dustflow.command", return_value=(1260, ["-c", "4096"])), \
+                    patch("dustflow.socket"), patch("gateway.serve", return_value=0) as serve:
+                dustflow.main()
+            serve.assert_awaited_once_with(1260, ["-c", "4096"], 120, prefix_checkpoint=prefix,
+                                           disk=expected, cache_limit=256*MIB, log_dir=dustflow.LOGS_DIR)
 
 class StreamingTests(unittest.TestCase):
     def test_interleaved_prompts(self):

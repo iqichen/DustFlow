@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 import unittest
+from unittest.mock import patch
 
 from diskcache import Store, cache_key, TTL, MIB
 
@@ -16,38 +17,53 @@ class DiskCacheTests(unittest.TestCase):
         self.store = Store(self.root)
         self.key = "a" * 64
 
-    def test_round_trip_and_binding(self):
-        data = b"private prefix " + os.urandom(MIB + 32)
-        self.store.plain.write_bytes(data)
-        self.assertTrue(self.store.save(self.key))
-        self.store.clear_temp()
-        path = self.store.path(self.key)
-        self.assertNotIn(b"private prefix", path.read_bytes())
-        other = Store(self.root)
-        self.assertTrue(other.restore(self.key))
-        self.assertEqual(other.plain.read_bytes(), data)
-        other.clear_temp()
-        changed = "b" * 64
-        path.rename(other.path(changed))
-        from cryptography.exceptions import InvalidTag
-        with self.assertRaises(InvalidTag):
-            other.restore(changed)
-        self.assertFalse(other.plain.exists())
-
-    def test_interrupted_save_and_invalid_tag(self):
-        self.store.plain.write_bytes(b"message")
-        self.store.save(self.key)
-        self.store.pending.write_bytes(b"incomplete")
-        store = Store(self.root)
-        self.assertFalse(store.pending.exists())
-        self.assertFalse(store.plain.exists())
+    def test_atomic_plaintext_commit_and_stats(self):
+        store = self.store
         path = store.path(self.key)
-        data = path.read_bytes()
-        path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
-        from cryptography.exceptions import InvalidTag
-        with self.assertRaises(InvalidTag):
-            store.restore(self.key)
-        self.assertFalse(store.plain.exists())
+        self.assertEqual(path, self.root / (self.key + ".slot"))
+        path.write_bytes(b"old")
+        data = b"prefix" + bytes(MIB)
+        store.pending.write_bytes(data)
+        self.assertEqual(path.read_bytes(), b"old")
+        self.assertEqual(store.stats()["entries"], 1)
+        with patch("diskcache.os.replace", wraps=os.replace) as replace:
+            self.assertTrue(store.commit(self.key))
+            replace.assert_called_once_with(store.pending, path)
+        self.assertEqual(path.read_bytes(), data)
+        self.assertFalse(store.pending.exists())
+        self.assertEqual(store.stats(), {"entries": 1, "size_mib": 1.0, "limit_mib": 4096.0})
+
+    def test_invalid_and_interrupted_exports_preserve_previous_slot(self):
+        store = Store(str(self.root / "nested"), limit=8)
+        path = store.path(self.key)
+        path.write_bytes(b"old")
+        self.assertFalse(store.commit(self.key))
+        for data in (b"", bytes(8), bytes(9)):
+            store.pending.write_bytes(data)
+            self.assertFalse(store.commit(self.key))
+            self.assertFalse(store.pending.exists())
+        store.pending.write_bytes(b"new")
+        with patch("diskcache.os.replace", side_effect=OSError), self.assertRaises(OSError):
+            store.commit(self.key)
+        self.assertFalse(store.pending.exists())
+        store.pending.write_bytes(b"partial")
+        store.prune()
+        self.assertTrue(store.pending.exists())
+        self.assertFalse(Store(store.root).pending.exists())
+        self.assertEqual(path.read_bytes(), b"old")
+
+    def test_invalid_names_and_touch(self):
+        for key in ("../", "A"*64, "x"*64, "a"*63, "a"*65, None):
+            with self.assertRaises(ValueError):
+                self.store.path(key)
+        self.store.touch(self.key)
+        self.assertFalse(self.store.exists(self.key))
+        path = self.store.path(self.key)
+        path.write_bytes(b"live")
+        os.utime(path, (1, 1))
+        self.store.touch(self.key)
+        self.store.prune()
+        self.assertTrue(self.store.exists(self.key))
 
     def test_eviction_and_expiration(self):
         now = time.time()
@@ -73,7 +89,12 @@ class DiskCacheTests(unittest.TestCase):
         self.assertIsNone(cache_key(b"model",b"{}"))
 
 class SchedulingTests(unittest.IsolatedAsyncioTestCase):
-    async def test_switch_exports_old_slot_and_continues_during_encryption(self):
+    def setUp(self):
+        usage = patch("gateway.shutil.disk_usage")
+        usage.start().return_value.free = 1024 * MIB
+        self.addCleanup(usage.stop)
+
+    async def test_switch_exports_old_slot_and_continues_during_commit(self):
         import asyncio
         from contextlib import asynccontextmanager
         from threading import Event
@@ -90,7 +111,7 @@ class SchedulingTests(unittest.IsolatedAsyncioTestCase):
             async def post(url, **kwargs):
                 yield Mock(read=AsyncMock())
 
-            store.save = Mock(side_effect=stalled)
+            store.commit = Mock(side_effect=stalled)
             g = Gateway(Mock(post=post), store, b"test", 900)
             try:
                 async with g.lock:
@@ -103,7 +124,7 @@ class SchedulingTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 release.set()
                 await g.close()
-            store.save.assert_called_once_with("main")
+            store.commit.assert_called_once_with("main")
             self.assertTrue(g.stage_free.is_set())
 
     async def test_no_switch_save_on_followup_or_unknown_identity(self):
@@ -169,11 +190,11 @@ class SchedulingTests(unittest.IsolatedAsyncioTestCase):
 
         with TemporaryDirectory() as tmp:
             store = Store(Path(tmp))
-            store.plain.write_bytes(b"previous")
-            store.save("b"*64)
+            store.pending.write_bytes(b"previous")
+            store.commit("b"*64)
             store.clear_temp()
             started, resume = Event(), Event()
-            save = store.save
+            save = store.commit
             restored = []
 
             def delayed_save(key):
@@ -185,12 +206,15 @@ class SchedulingTests(unittest.IsolatedAsyncioTestCase):
             @asynccontextmanager
             async def post(url, **kwargs):
                 if url.endswith("save"):
-                    store.plain.write_bytes(b"current")
+                    self.assertTrue(g.lock.locked())
+                    self.assertEqual(kwargs["json"]["filename"], "pending.slot")
+                    store.pending.write_bytes(b"current")
                 else:
-                    restored.append(store.plain.read_bytes())
+                    self.assertEqual(kwargs["json"]["filename"], "b"*64 + ".slot")
+                    restored.append((store.root / kwargs["json"]["filename"]).read_bytes())
                 yield Mock(read=AsyncMock())
 
-            store.save = delayed_save
+            store.commit = delayed_save
             g = Gateway(Mock(post=post), store, b"test", 900)
             g.writer = asyncio.create_task(g.checkpoint("a"*64, "save"))
             try:
@@ -198,7 +222,7 @@ class SchedulingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(g.lock.locked())
                 async with g.lock:
                     await asyncio.wait_for(g.checkpoint("c"*64, "restore"), 0.5)
-                    self.assertEqual(store.plain.read_bytes(), b"current")
+                    self.assertEqual(store.pending.read_bytes(), b"current")
                     hit = asyncio.create_task(g.checkpoint("b"*64, "restore"))
                     await asyncio.sleep(0)
                     self.assertFalse(hit.done())
@@ -208,9 +232,22 @@ class SchedulingTests(unittest.IsolatedAsyncioTestCase):
                 resume.set()
                 await g.close()
             self.assertEqual(restored, [b"previous"])
-            self.assertFalse(store.plain.exists())
-            self.assertTrue(store.restore("a"*64))
-            self.assertEqual(store.plain.read_bytes(), b"current")
+            self.assertFalse(store.pending.exists())
+            self.assertEqual(store.path("a"*64).read_bytes(), b"current")
+            self.assertEqual((g.cache_saves, g.cache_restores, g.last_cache_event), (1, 1, "restore_ok"))
+
+    async def test_low_space_skips_export(self):
+        import asyncio
+        from unittest.mock import Mock
+        from gateway import Gateway
+        with TemporaryDirectory() as tmp:
+            g = Gateway(Mock(), Store(tmp), b"test", 0)
+            exported = asyncio.Event()
+            with patch("gateway.shutil.disk_usage") as usage:
+                usage.return_value.free = 1024 * MIB - 1
+                await g.checkpoint("a"*64, "save", exported=exported)
+            g.client.post.assert_not_called()
+            self.assertTrue(exported.is_set() and g.stage_free.is_set())
 
     async def test_followup_cancels_pending_save(self):
         import asyncio

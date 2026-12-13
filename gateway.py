@@ -12,13 +12,13 @@ import time
 import aiohttp
 from aiohttp import web
 import win32event
-from dustflow import VERSION
-from lifecycle import event_name
-from diskcache import Store, candidate, chat_request, exclusive, model_id, MIB
+from dustflow import VERSION, LOGS_DIR
+from lifecycle import event_name, rotate_log
+from diskcache import Store, candidate, chat_request, exclusive, model_id, MIB, LIMIT
 
 HOST = "127.0.0.1"
 CHAT = "/v1/chat/completions"
-READ = {"/health", "/v1/models", "/models", "/props"}
+READ = {"/dustflow/status", "/health", "/v1/models", "/models", "/props"}
 WRITE = {CHAT, "/v1/completions", "/v1/responses", "/v1/embeddings",
          "/completion", "/tokenize", "/detokenize", "/apply-template"}
 SAVE_INTERVAL = 60
@@ -26,6 +26,17 @@ QUIET_SECONDS = 3
 # With 768 MiB of prompt cache, three other chats evicted the original
 # even at ~830 tokens each. This estimates residency, not cache validity.
 RECENT_CHATS = 3
+
+
+def is_auxiliary_request(data):
+    if not data or type(data.get("max_tokens")) is not int or data["max_tokens"] > 64:
+        return False
+    messages = data.get("messages")
+    if not isinstance(messages, list) or len(messages) != 1:
+        return False
+    content = messages[0].get("content") or ""
+    length = len(content) if isinstance(content, str) else sum(len(part["text"]) for part in content)
+    return length < 1500
 
 
 def shared_block(data):
@@ -41,16 +52,21 @@ def shared_block(data):
 
 
 class Gateway:
-    def __init__(self, client, store, version, idle, prefix_checkpoint="auto", context=65536):
+    def __init__(self, client, store, version, idle, prefix_checkpoint="auto", context=65536, model=""):
         self.client = client
         self.store = store
         self.version = version
         self.idle = idle
         self.prefix_checkpoint = prefix_checkpoint
         self.context = context
+        self.model = model
+        self.started_at = time.monotonic()
+        self.cache_saves = self.cache_restores = 0
+        self.last_cache_event = None
+        self.active_inference = False
         self.slot_used = False
         self.lock = asyncio.Lock()
-        # The slot can serve new requests while the exported file is encrypted.
+        # The slot can serve new requests while the exported file is committed.
         self.stage_free = asyncio.Event()
         self.stage_free.set()
         self.last = 0
@@ -62,6 +78,30 @@ class Gateway:
         self.closing = False
         self.ready = asyncio.Event()
         self.ready.set()
+
+    async def status(self):
+        state = "starting"
+        if self.ready.is_set():
+            try:
+                async with self.client.get("/props", timeout=2) as response:
+                    response.raise_for_status()
+                    props = await response.json()
+                    state = "sleeping" if props.get("is_sleeping") else "ready"
+            except (aiohttp.ClientError, OSError, ValueError, AttributeError, TimeoutError, RuntimeError):
+                state = "unavailable"
+        remaining = None
+        if self.idle > 0 and state == "ready":
+            remaining = max(0, int(self.idle - (time.monotonic() - (self.last or self.started_at))))
+        cache = {"enabled": False}
+        if self.store is not None:
+            stats = await asyncio.to_thread(self.store.stats)
+            cache = dict(enabled=True, **stats,
+                         saves=self.cache_saves, restores=self.cache_restores,
+                         last_event=self.last_cache_event)
+        return web.json_response(dict(version=VERSION, state=state, model=self.model,
+                                      context=self.context, busy=self.lock.locked(),
+                                      idle_seconds=self.idle, idle_remaining_s=remaining, cache=cache),
+                                 headers={"X-DustFlow-Version": VERSION, "Cache-Control": "no-store"})
 
     async def prime_prefix(self, data):
         """Seed one earlier recurrent state on a cold slot. Never edit the chat."""
@@ -117,12 +157,12 @@ class Gateway:
             self.pending = None
         self.pending_key = None
 
-    async def before_chat(self, identity):
-        # Caller owns the slot. Only wait for export; encryption can run
+    async def before_chat(self, identity, data=None):
+        # Caller owns the slot. Only wait for export; commit can run
         # alongside inference. Never queue another export behind a busy disk.
         old = self.pending_key
         self.cancel_pending()
-        if (self.closing or not old or not identity or old == identity
+        if (is_auxiliary_request(data) or self.closing or not old or not identity or old == identity
                 or old in self.saved or (self.writer and not self.writer.done())):
             return
         exported = asyncio.Event()
@@ -172,45 +212,62 @@ class Gateway:
         # Restores are called with the slot locked. An absent key must never
         # queue behind an unrelated background write.
         store = self.store
-        if action == "restore" and not self.stage_free.is_set():
-            if not store.path(key).exists():
-                return
-            await self.stage_free.wait()
+        owns_pending = False
         try:
-            if action == "save" and shutil.disk_usage(store.root).free < store.limit + 512*MIB:
-                return
             if action == "restore":
-                if not await asyncio.to_thread(store.restore, key):
+                if not store.exists(key):
                     return
-                if shutil.disk_usage(store.root).free < 512*MIB:
-                    return
-            async with (self.lock if action == "save" and exported is None else nullcontext()):
-                async with self.client.post("/slots/0?action=" + action,
-                                            json={"filename": store.plain.name}, timeout=90) as r:
+                if not self.stage_free.is_set():
+                    await self.stage_free.wait()
+                    if not store.exists(key):
+                        return
+                async with self.client.post("/slots/0?action=restore",
+                                            json={"filename": store.slot_name(key)}, timeout=90) as r:
                     r.raise_for_status()
                     await r.read()
-                if action == "save":
-                    self.stage_free.clear()
-                    if exported is not None:
-                        exported.set()
-            if action == "save":
-                if not await asyncio.to_thread(store.save, key):
+                store.touch(key)
+                self.cache_restores += 1
+                self.last_cache_event = "restore_ok"
+                return True
+
+            # before_chat already holds the slot lock through exported.set().
+            async with (self.lock if exported is None else nullcontext()):
+                await self.stage_free.wait()
+                owns_pending = True
+                if shutil.disk_usage(store.root).free < 1024 * MIB:
                     return
+                async with self.client.post("/slots/0?action=save",
+                                            json={"filename": store.pending.name}, timeout=90) as r:
+                    r.raise_for_status()
+                    await r.read()
+                self.stage_free.clear()
+                if exported is not None:
+                    exported.set()
+            # Cancellation cannot stop a worker thread. Keep pending.slot reserved
+            # until the rename and eviction have actually finished.
+            commit = asyncio.create_task(asyncio.to_thread(store.commit, key))
+            try:
+                committed = await asyncio.shield(commit)
+            except asyncio.CancelledError:
+                await commit
+                raise
+            if committed:
                 self.saved[key] = time.monotonic()
-            print(f"DustFlow cache: {action} OK", flush=True)
-            return True
+                self.cache_saves += 1
+                self.last_cache_event = "save_ok"
+                return True
         except Exception as exc:
             print(f"DustFlow cache: {action} skipped ({type(exc).__name__})", flush=True)
         finally:
-            try:
-                store.clear_temp()
-            except OSError as exc:
-                print(f"DustFlow cache: temporary file cleanup failed ({exc})", flush=True)
-            finally:
-                if action == "save":
+            if owns_pending:
+                try:
+                    store.clear_temp()
+                except OSError as exc:
+                    print(f"DustFlow cache: temporary file cleanup failed ({exc})", flush=True)
+                finally:
                     self.stage_free.set()
-                    if exported is not None:
-                        exported.set()
+            if exported is not None:
+                exported.set()
 
     async def handle(self, request):
         route = request.path
@@ -219,6 +276,8 @@ class Gateway:
             raise web.HTTPNotFound()
         if request.headers.get("Origin") not in (None, f"http://{HOST}:{request.url.port}"):
             raise web.HTTPForbidden()
+        if route == "/dustflow/status":
+            return await self.status()
         body = await request.read()
         data = chat_request(body) if route == CHAT else None
         identity, eligible = candidate(self.version, data) if self.store is not None else (None, False)
@@ -232,15 +291,17 @@ class Gateway:
             if inference:
                 if request.transport is None or request.transport.is_closing():
                     raise web.HTTPBadRequest(text="Client disconnected")
-                if time.monotonic() - self.last >= self.idle:
+                if self.idle > 0 and time.monotonic() - self.last >= self.idle:
                     self.warm.clear()
                     self.cancel_pending()
                     self.slot_used = False
                 if route == CHAT:
-                    await self.before_chat(identity)
+                    await self.before_chat(identity, data)
                 else:
                     self.cancel_pending()
             try:
+                if inference:
+                    self.active_inference = True
                 if key and not self.warm.get(key) and await self.checkpoint(key, "restore"):
                     self.slot_used = True
                 if route == CHAT and self.prefix_checkpoint and not self.slot_used:
@@ -262,7 +323,7 @@ class Gateway:
                     async for chunk in upstream.content.iter_any():
                         await response.write(chunk)
                     await response.write_eof()
-                    if upstream.status == 200:
+                    if upstream.status == 200 and not is_auxiliary_request(data):
                         self.remember(identity, eligible)
                     if key and upstream.status == 200:
                         now = time.monotonic()
@@ -276,13 +337,17 @@ class Gateway:
                 raise web.HTTPServiceUnavailable(text="Model server not available")
             finally:
                 if inference:
+                    self.active_inference = False
                     self.last = time.monotonic()
 
 
-async def serve(port, cmd, idle, root=None, *, prefix_checkpoint="auto", disk=True):
-    root = root or Path(os.environ["LOCALAPPDATA"]) / "DustFlow" / "cache-v1"
+async def serve(port, cmd, idle, root=None, *, prefix_checkpoint="auto", disk=True,
+                cache_limit=None, log_dir=None):
+    if disk:
+        root = Path(root) if root else Path(os.environ["LOCALAPPDATA"]) / "DustFlow" / "cache-v2"
+    log_dir = Path(log_dir or LOGS_DIR)
     with (exclusive(root) if disk else nullcontext()):
-        store = Store(root) if disk else None
+        store = Store(root, limit=cache_limit or LIMIT) if disk else None
         version = model_id(cmd) if disk else b""
         with socket.socket() as s:
             s.bind((HOST, 0))
@@ -290,24 +355,28 @@ async def serve(port, cmd, idle, root=None, *, prefix_checkpoint="auto", disk=Tr
         args = cmd.copy()
         args[args.index("--port")+1] = str(backend)
         if store:
-            args += ["--slot-save-path", str(store.stage)]
+            args += ["--slot-save-path", str(store.root)]
         token = secrets.token_hex(32)
         async with aiohttp.ClientSession(
             f"http://{HOST}:{backend}", headers={"Authorization": "Bearer " + token},
             timeout=aiohttp.ClientTimeout(total=None, sock_connect=5),
         ) as client:
-            gateway = Gateway(client, store, version, idle, prefix_checkpoint, int(cmd[cmd.index("-c")+1]))
+            gateway = Gateway(client, store, version, idle, prefix_checkpoint, int(cmd[cmd.index("-c")+1]),
+                              model=cmd[cmd.index("--alias")+1] if "--alias" in cmd else "")
             gateway.ready.clear()
             app = web.Application(client_max_size=64*MIB)
             app.router.add_route("*", "/{tail:.*}", gateway.handle)
             runner = web.AppRunner(app, access_log=None, shutdown_timeout=5)
             await runner.setup()
-            proc = None
+            proc = log = None
             stopping = False
             try:
                 await web.TCPSite(runner, HOST, port).start()
                 event = win32event.CreateEvent(None, True, False, event_name(port))
-                proc = subprocess.Popen(args, env={**os.environ, "LLAMA_API_KEY": token})
+                log = rotate_log(log_dir, "backend").open("wb")
+                proc = subprocess.Popen(args, env={**os.environ, "LLAMA_API_KEY": token},
+                                        stdout=log, stderr=subprocess.STDOUT,
+                                        creationflags=subprocess.CREATE_NO_WINDOW)
                 while proc.poll() is None:
                     if win32event.WaitForSingleObject(event, 0) == win32event.WAIT_OBJECT_0:
                         stopping = True
@@ -327,8 +396,16 @@ async def serve(port, cmd, idle, root=None, *, prefix_checkpoint="auto", disk=Tr
                     await gateway.close(flush=stopping)
                     await runner.cleanup()
                 finally:
-                    if proc is not None and proc.poll() is None:
-                        proc.terminate()
-                        proc.wait()
-                    if store:
-                        store.clear_temp()
+                    try:
+                        if proc is not None and proc.poll() is None:
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=10)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait(timeout=5)
+                    finally:
+                        if log is not None:
+                            log.close()
+                        if store:
+                            store.clear_temp()

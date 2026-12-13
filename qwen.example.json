@@ -11,7 +11,8 @@
     }
   },
   "model": {
-    "name": "qwen4-35b"
+    "name": "qwen4-35b",
+    "baseUrl": "http://127.0.0.1:1260/v1"
   },
   "modelProviders": {
     "openai": [
@@ -32,7 +33,7 @@
           }
         },
         "generationConfig": {
-          "contextWindowSize": 65536,
+          "contextWindowSize": 98304,
           "samplingParams": {
             "max_tokens": 8192
           }

@@ -1,18 +1,22 @@
 {
   "default": "qwen4-35b",
   "port": 1260,
+  "idle_minutes": 30,
+  "disk_cache": true,
+  "cache_limit_mib": 4096,
+  "prefix_checkpoint": "auto",
   "models": {
     "qwen4-35b": {
       "path": "../../model/Qwen4-35B-A3B/Qwen4-35B-A3B-abliterated-UD-Q3_K_XL-00001-of-00002.gguf",
       "options": {
-        "context": 65536,
+        "context": 98304,
         "kv": "q8_0",
-        "reserve_mib": 2200,
-        "cache_mib": 768,
-        "ubatch": 256,
+        "reserve_mib": 800,
+        "cache_mib": 2048,
+        "ubatch": 1024,
         "reasoning": "on",
         "threads": 8,
-        "batch_threads": 12,
+        "batch_threads": 20,
         "mtp_tokens": 2
       }
     }

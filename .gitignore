@@ -1,4 +1,5 @@
 runs/
+logs/
 __pycache__/
 local.json
 runtime/
@@ -8,6 +9,7 @@ models/
 .venv/
 .env
 *.dfc
+*.slot
 *.log
 *.tmp
 *.zip

@@ -1,4 +1,4 @@
-# DustFlow 1.1.0
+# DustFlow 1.3.0
 
 在 12 GB 或 16 GB 显存的 Windows 电脑上，通过 Qwen Code Desktop 使用本地 Qwen 模型。1.1 提供 Qwen4 35B 的单模型管线，实测设备为 RTX 5070 Ti Laptop 12 GB、32 GB 内存。16 GB 待实机验证，27B 暂缓。具体的显存预留、CPU 线程和功耗策略留给本机部署时调优。
 
