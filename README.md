@@ -1,8 +1,10 @@
-# DustFlow
+# DustFlow 1.0
 
-项目方向、开发约定和实测结果见 [开发记录](DEVELOPMENT.md)。
+在 12 GB 或 16 GB 显存的 Windows 电脑上，通过 Qwen Code Desktop 使用本地 Qwen 模型。1.0 提供 Qwen4 35B 的单模型管线，实测设备为 RTX 5070 Ti Laptop 12 GB、32 GB 内存。16 GB 待实机验证，27B 暂缓。具体的显存预留、CPU 线程和功耗策略留给本机部署时调优。
 
-DustFlow 用独立的模型配置启动本地 llama.cpp 服务。多个 GGUF 模型可以放在同一份配置里，每次启动加载一个。服务只监听 127.0.0.1，提供 OpenAI 兼容的文本对话接口。客户端配置由用户管理。
+Qwen Code Desktop → DustFlow（仅本机）→ llama.cpp。客户端和模型负责工具、思考和任务结束判断。DustFlow 原样转发请求和流式输出，管理启动、单槽排队、缓存复用和空闲卸载。默认示例使用 64K 上下文、Q8 KV、MTP 2 和高思考档。DustFlow 不改写提示词，不裁剪聊天记录。客户端仍可能在长会话中自行压缩。
+
+**已部署用户**　双击 DustFlow.cmd 启动，打开 Qwen Code Desktop，选择 DustFlow Qwen4 35B · 高。双击 Stop.cmd 停止。用 `python dustflow.py status` 查看实际服务版本、模型、窗口和休眠状态。测试结果和取舍见 [开发记录](DEVELOPMENT.md)。
 
 ## 启动
 
@@ -16,13 +18,23 @@ python dustflow.py check
 python dustflow.py serve
 ~~~
 
-等日志显示 model loaded。按 Ctrl+C 退出，之后可用 python dustflow.py serve 其他模型ID 切换。Stop.cmd 会强制停止本目录 runtime 下的全部 llama-server 进程，仅适合无请求时应急使用。它不会停止 PATH 中其他位置的服务。
+看到 DustFlow 1.0.0 ready 后即可使用。网关启动后收到的推理请求会等待后端就绪。用 Stop.cmd 或 `python dustflow.py stop` 通知当前 Windows 会话中配置端口对应的 1.0 实例退出，等待当前推理和待保存的快照完成。使用自定义配置启动时，停止也要指定相同的 `--config`。Ctrl+C 可中断服务，可能丢失待保存进度。
 
 服务连续空闲 15 分钟后自动卸载模型，进程和本机地址保留。下次推理请求会触发重新加载，首段正文需要额外等待。客户端仍需发送对话历史。运行库需支持 `--sleep-idle-seconds` 和 `--slot-save-path`。连接启动器显示的地址，后端日志中的随机端口供内部使用。
 
-## SSD 会话缓存
+## Qwen Code Desktop 配置
 
-长文本聊天通过本机网关流式转发。消息正文合计至少 4096 个字符、首条用户消息为文本时，回答结束并空闲 3 秒后尝试保存单槽状态。同一对话的连续追问会取消尚未开始的保存。如果在这 3 秒内直接切到另一段可识别的聊天，网关会在切换前尝试导出原对话，已有后台写入时跳过这次导出。导出状态时推理仍需排队，随后加密和写盘在后台完成，只有需要从磁盘恢复快照的请求才需等待共用临时文件释放。同一候选记录每分钟最多写一次。网关用最近三组不同的对话前缀估计内存缓存是否仍可用，短对话也计入，但不写盘。切回更早的长对话、进程重启或休眠后，网关根据模型文件、运行库、参数和首条用户消息的前缀选择候选，由后端核对可复用的 token。命中量取决于实际历史。没有缓存也可正常推理。
+在 Desktop 0.29.10 上验证了 [本地配置示例](qwen.example.json) 中的模型条目。退出桌面端，在 `%USERPROFILE%\.qwen\settings.json` 合并示例中的字段，保留已有提供商和个人设置。将 `DUSTFLOW_LOCAL_KEY=local-only` 添加到同目录的 `.env`（本机占位值）。示例关闭自动记忆提取以减少额外推理，会停止自动提炼跨会话记忆，按需保留原设置。若已配置好，无需重复操作。
+
+客户端的模型 ID、端口、上下文长度应与 local.json 一致。示例提供低、高、极高三档。输出上限为 8192 token。不要使用这个模型模板未通过验证的 medium。
+
+## 前缀复用和 SSD 缓存
+
+冷槽遇到符合条件的多段文本首轮时，DustFlow 从实际模板中定位第一段长文本，在其末端附近预填并丢弃一个生成 token，再发送完整请求。切工作区时，后端有机会从此处接着算。已恢复的快照、已有历史、图像和短输入跳过预填。收益取决于共享前缀，首次可能稍慢，恢复点会占用额外内存。可用 `python dustflow.py serve --prefix-checkpoint 0` 关闭。复用节省计算，输入仍然计入窗口。
+
+纯文本正文合计至少 4096 字符时可使用加密 SSD 快照。首条用户消息为多段文本时，用全部分段计算标识，且有助手历史后才参与读写。普通字符串沿用前 2048 字符。多媒体、`store: false`、`cache_prompt: false` 跳过快照。用 `python dustflow.py serve --no-disk-cache` 可完全停用快照读写，已有文件保留。
+
+回答后等待 3 秒空档，追问取消尚未开始的保存。若立即切到另一段可识别的聊天，网关会尝试在切换前导出。导出期间需要排队，之后加密及写盘可与推理重叠。进程内同一候选每分钟最多保存一次。最近三组对话优先用内存。切回更早的长对话、重启或休眠后，网关按模型、运行库、参数和首条用户消息选择候选，后端核对可复用的 token。实际命中取决于历史。
 
 缓存位于 `%LOCALAPPDATA%\DustFlow\cache-v1`。快照使用 AES-256-GCM 加密，密钥由 Windows 当前用户的 DPAPI 保护。加密快照合计上限 4 GiB，优先淘汰最久未用的记录，启动及读写时清理超过 7 天未使用的记录。单次写入期间还需要中转空间。仅允许一个实例使用这个目录。
 
@@ -68,6 +80,12 @@ Invoke-RestMethod "$base/chat/completions" -Method Post -ContentType application
 | UD-Q3_K_XL 第二片 | 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4 |
 
 ## 测量
+
+先停止日常服务。在项目根目录运行下方验收脚本，参数为 Desktop 安装目录。脚本会加载 35B，在临时用户目录及两个空工作区，调用桌面版自带 CLI 测中文回答、读文件计算通过率和切回原工作区。三次请求计时包含 CLI 启动及工具调用，排除模型加载。加 `--reference` 可关闭额外前缀和 SSD 缓存做对照。测量时不要另启推理服务。
+
+~~~powershell
+.\.venv\Scripts\python.exe acceptance.py 'D:\Agents\Qwen Code Desktop'
+~~~
 
 在服务空闲时另开终端运行。探针会使用唯一槽位并改变缓存。自定义端口时传 --port。
 

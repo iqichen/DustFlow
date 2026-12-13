@@ -1,0 +1,43 @@
+{
+  "general": {
+    "outputLanguage": "Chinese"
+  },
+  "memory": {
+    "enableManagedAutoMemory": false
+  },
+  "security": {
+    "auth": {
+      "selectedType": "openai"
+    }
+  },
+  "model": {
+    "name": "qwen4-35b"
+  },
+  "modelProviders": {
+    "openai": [
+      {
+        "id": "qwen4-35b",
+        "name": "DustFlow Qwen4 35B",
+        "baseUrl": "http://127.0.0.1:1260/v1",
+        "envKey": "DUSTFLOW_LOCAL_KEY",
+        "capabilities": {
+          "reasoning": {
+            "profile": "openai-effort",
+            "efforts": [
+              "low",
+              "high",
+              "xhigh"
+            ],
+            "defaultEffort": "high"
+          }
+        },
+        "generationConfig": {
+          "contextWindowSize": 65536,
+          "samplingParams": {
+            "max_tokens": 8192
+          }
+        }
+      }
+    ]
+  }
+}
