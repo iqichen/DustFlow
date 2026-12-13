@@ -225,3 +225,43 @@ class SchedulingTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.1)
             await g.close()
         g.checkpoint.assert_awaited_once_with("fresh", "save")
+
+class DesktopTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.parts = [{"type": "text", "text": "system context" * 500},
+                      {"type": "text", "text": "alpha"}, {"type": "text", "text": "hello"}]
+        self.messages = [{"role": "user", "content": self.parts}]
+
+    def key(self, **options):
+        return cache_key(b"version", json.dumps(dict(messages=self.messages, **options)).encode())
+
+    def test_only_history_exports_and_all_text_parts_count(self):
+        self.assertIsNone(self.key())
+        self.messages += [{"role":"assistant", "content":None, "tool_calls":[{}]},
+                          {"role":"tool", "content":"ok"}]
+        original = self.key()
+        self.assertIsNotNone(original)
+        self.messages.append({"role":"user","content":"again"})
+        self.assertEqual(self.key(), original)
+        self.parts[-2]["text"] = "bravo"
+        self.assertNotEqual(self.key(), original)
+        self.parts[-2]["text"] = "alpha"
+        self.parts[-1]["text"] = "other"
+        self.assertNotEqual(self.key(), original)
+
+    def test_opt_out_and_mixed_media(self):
+        self.messages.append({"role":"assistant", "content":"done"})
+        for opt in ({"cache_prompt":False}, {"store":False}, {"lora":[{}]}):
+            self.assertIsNone(self.key(**opt))
+        self.parts.append({"type":"image_url"})
+        self.assertIsNone(self.key())
+
+    async def test_stop_flushes_once(self):
+        from unittest.mock import AsyncMock
+        from gateway import Gateway
+        g = Gateway(None, None, b"test", 900)
+        g.checkpoint = AsyncMock()
+        g.schedule("final")
+        await g.close(flush=True)
+        await g.close(flush=True)
+        g.checkpoint.assert_awaited_once_with("final", "save")

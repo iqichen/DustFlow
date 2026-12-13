@@ -1,7 +1,6 @@
 """Loopback streaming gateway. Serialize inference and checkpoint operations on slot 0."""
 import asyncio
 from contextlib import nullcontext
-import json
 import os
 from pathlib import Path
 import secrets
@@ -12,7 +11,9 @@ import time
 
 import aiohttp
 from aiohttp import web
-from diskcache import Store, conversation, exclusive, model_id, MIB
+import win32event
+from dustflow import VERSION, stop_event
+from diskcache import Store, candidate, chat_request, exclusive, model_id, MIB
 
 HOST = "127.0.0.1"
 CHAT = "/v1/chat/completions"
@@ -26,34 +27,26 @@ QUIET_SECONDS = 3
 RECENT_CHATS = 3
 
 
-def initial_text_chat(data):
-    """Exclude continuations, multimodal inputs and requests opting out of reuse."""
-    if not isinstance(data, dict) or not data.get("cache_prompt", True) or data.get("lora"):
-        return False
-    messages = data.get("messages")
-    if not isinstance(messages, list) or not messages:
-        return False
-    for message in messages:
-        if not isinstance(message, dict) or message.get("role") not in ("system", "developer", "user"):
-            return False
-        content = message.get("content")
-        if isinstance(content, str):
-            continue
-        if not isinstance(content, list) or not content:
-            return False
-        for part in content:
-            if not isinstance(part, dict) or part.get("type") != "text" or not isinstance(part.get("text"), str):
-                return False
-    return messages[-1]["role"] == "user"
+def shared_block(data):
+    """The leading text block of a multipart first turn often spans workspaces."""
+    messages = data["messages"]
+    if len(messages) < 2 or not all(m.get("role") in ("system", "developer") for m in messages[:-1]):
+        return None
+    parts = messages[-1]["content"]
+    if (not isinstance(parts, list) or len(parts) < 2 or len(parts[0]["text"]) < 1024
+            or sum(len(p["text"]) for p in parts[1:]) < 256):
+        return None
+    return parts[0]["text"]
 
 
 class Gateway:
-    def __init__(self, client, store, version, idle, prefix_checkpoint=0):
+    def __init__(self, client, store, version, idle, prefix_checkpoint="auto", context=65536):
         self.client = client
         self.store = store
         self.version = version
         self.idle = idle
         self.prefix_checkpoint = prefix_checkpoint
+        self.context = context
         self.slot_used = False
         self.lock = asyncio.Lock()
         # The slot can serve new requests while the exported file is encrypted.
@@ -66,23 +59,37 @@ class Gateway:
         self.pending_key = None
         self.writer = None
         self.closing = False
+        self.ready = asyncio.Event()
+        self.ready.set()
 
-    async def prime_prefix(self, body):
+    async def prime_prefix(self, data):
         """Seed one earlier recurrent state on a cold slot. Never edit the chat."""
         try:
-            data = json.loads(body)
-            if not initial_text_chat(data):
+            if not data or not data["messages"] or data["messages"][-1].get("role") != "user":
+                return
+            if any(m.get("role") not in ("system", "developer", "user") for m in data["messages"]):
+                return
+            auto = self.prefix_checkpoint == "auto"
+            block = shared_block(data) if auto else None
+            if auto and not block:
                 return
             async with self.client.post("/apply-template", json=data, timeout=30) as r:
                 r.raise_for_status()
                 prompt = (await r.json())["prompt"]
+            if auto:
+                # Use the rendered template. Never infer token offsets from character counts.
+                if prompt.count(block) != 1:
+                    return
+                prompt = prompt[:prompt.index(block) + len(block)]
             async with self.client.post("/tokenize", json={
                 "content": prompt, "add_special": False, "parse_special": True
             }, timeout=15) as r:
                 r.raise_for_status()
                 tokens = (await r.json())["tokens"]
-            n = self.prefix_checkpoint
-            if not isinstance(tokens, list) or len(tokens) < n + 512:
+            if not isinstance(tokens, list):
+                return
+            n = len(tokens) - 8 if auto else self.prefix_checkpoint
+            if n < 512 or n > self.context - 512 or (not auto and len(tokens) < n + 512):
                 return
             # One discarded token creates a checkpoint just before the split.
             # The next request is evaluated in full by the normal chat route.
@@ -92,7 +99,7 @@ class Gateway:
             }, timeout=120) as r:
                 r.raise_for_status()
                 await r.read()
-        except (aiohttp.ClientError, TimeoutError, ValueError, TypeError, KeyError) as exc:
+        except (aiohttp.ClientError, TimeoutError, ValueError, TypeError, KeyError, AttributeError) as exc:
             print(f"DustFlow prefix: skipped ({type(exc).__name__})", flush=True)
 
     def remember(self, identity, eligible):
@@ -128,15 +135,18 @@ class Gateway:
 
     def schedule(self, key):
         def start():
-            if self.pending is not timer or self.closing or self.lock.locked():
+            if self.pending is not timer or self.closing:
                 return
-            if self.writer and not self.writer.done():
+            if self.lock.locked() or (self.writer and not self.writer.done()):
                 self.schedule(key)
                 return
             self.writer = asyncio.create_task(write())
 
         async def write():
-            if self.pending is not timer or self.lock.locked():
+            if self.pending is not timer or self.closing:
+                return
+            if self.lock.locked():
+                self.schedule(key)
                 return
             self.cancel_pending()
             if key not in self.saved:
@@ -146,11 +156,16 @@ class Gateway:
         self.pending = timer
         self.pending_key = key
 
-    async def close(self):
+    async def close(self, flush=False):
         self.closing = True
-        self.cancel_pending()
+        self.ready.set()
+        async with (self.lock if flush else nullcontext()):
+            key = self.pending_key
+            self.cancel_pending()
         if self.writer:
             await self.writer
+        if flush and key and key not in self.saved:
+            await self.checkpoint(key, "save")
 
     async def checkpoint(self, key, action, *, exported=None):
         # Restores are called with the slot locked. An absent key must never
@@ -204,10 +219,18 @@ class Gateway:
         if request.headers.get("Origin") not in (None, f"http://{HOST}:{request.url.port}"):
             raise web.HTTPForbidden()
         body = await request.read()
-        identity, eligible = conversation(self.version, body) if route == CHAT else (None, False)
+        data = chat_request(body) if route == CHAT else None
+        identity, eligible = candidate(self.version, data) if self.store is not None else (None, False)
         key = identity if eligible else None
+        inference = not read and route not in ("/tokenize", "/detokenize", "/apply-template")
+        if not read:
+            await self.ready.wait()
         async with (nullcontext() if read else self.lock):
-            if not read:
+            if self.closing:
+                raise web.HTTPServiceUnavailable(text="DustFlow stopping")
+            if inference:
+                if request.transport is None or request.transport.is_closing():
+                    raise web.HTTPBadRequest(text="Client disconnected")
                 if time.monotonic() - self.last >= self.idle:
                     self.warm.clear()
                     self.cancel_pending()
@@ -220,8 +243,10 @@ class Gateway:
                 if key and not self.warm.get(key) and await self.checkpoint(key, "restore"):
                     self.slot_used = True
                 if route == CHAT and self.prefix_checkpoint and not self.slot_used:
-                    await self.prime_prefix(body)
-                if not read and route not in ("/tokenize", "/detokenize", "/apply-template"):
+                    await self.prime_prefix(data)
+                if request.transport is None or request.transport.is_closing():
+                    raise web.HTTPBadRequest(text="Client disconnected")
+                if inference:
                     self.slot_used = True
                 async with self.client.request(
                     request.method, route, params=request.query, data=body or None,
@@ -230,6 +255,7 @@ class Gateway:
                     response = web.StreamResponse(status=upstream.status, headers={
                         "Content-Type": upstream.headers.get("Content-Type", "application/json"),
                         "Cache-Control": "no-store",
+                        "X-DustFlow-Version": VERSION,
                     })
                     await response.prepare(request)
                     async for chunk in upstream.content.iter_any():
@@ -242,46 +268,66 @@ class Gateway:
                         self.saved = {k: t for k, t in self.saved.items() if now - t < SAVE_INTERVAL}
                         if key not in self.saved and not self.closing:
                             self.schedule(key)
+                        elif key not in self.saved:
+                            self.pending_key = key
                     return response
             except aiohttp.ClientConnectorError:
-                raise web.HTTPServiceUnavailable(text="Model server starting")
+                raise web.HTTPServiceUnavailable(text="Model server not available")
             finally:
-                if not read:
+                if inference:
                     self.last = time.monotonic()
 
 
-async def serve(port, cmd, idle, root=None, *, prefix_checkpoint=0):
+async def serve(port, cmd, idle, root=None, *, prefix_checkpoint="auto", disk=True):
     root = root or Path(os.environ["LOCALAPPDATA"]) / "DustFlow" / "cache-v1"
-    with exclusive(root):
-        store = Store(root)
-        version = model_id(cmd)
+    with (exclusive(root) if disk else nullcontext()):
+        store = Store(root) if disk else None
+        version = model_id(cmd) if disk else b""
         with socket.socket() as s:
             s.bind((HOST, 0))
             backend = s.getsockname()[1]
         args = cmd.copy()
         args[args.index("--port")+1] = str(backend)
-        args += ["--slot-save-path", str(store.stage)]
+        if store:
+            args += ["--slot-save-path", str(store.stage)]
         token = secrets.token_hex(32)
         async with aiohttp.ClientSession(
             f"http://{HOST}:{backend}", headers={"Authorization": "Bearer " + token},
             timeout=aiohttp.ClientTimeout(total=None, sock_connect=5),
         ) as client:
-            gateway = Gateway(client, store, version, idle, prefix_checkpoint)
+            gateway = Gateway(client, store, version, idle, prefix_checkpoint, int(cmd[cmd.index("-c")+1]))
+            gateway.ready.clear()
             app = web.Application(client_max_size=64*MIB)
             app.router.add_route("*", "/{tail:.*}", gateway.handle)
             runner = web.AppRunner(app, access_log=None, shutdown_timeout=5)
             await runner.setup()
             proc = None
+            stopping = False
             try:
                 await web.TCPSite(runner, HOST, port).start()
+                event = win32event.CreateEvent(None, True, False, stop_event(port))
                 proc = subprocess.Popen(args, env={**os.environ, "LLAMA_API_KEY": token})
                 while proc.poll() is None:
+                    if win32event.WaitForSingleObject(event, 0) == win32event.WAIT_OBJECT_0:
+                        stopping = True
+                        return 0
+                    if not gateway.ready.is_set():
+                        try:
+                            async with client.get("/health", timeout=2) as r:
+                                if r.status == 200:
+                                    gateway.ready.set()
+                                    print(f"DustFlow {VERSION} ready | http://{HOST}:{port}/v1", flush=True)
+                        except (aiohttp.ClientError, TimeoutError):
+                            pass
                     await asyncio.sleep(.25)
                 return proc.returncode
             finally:
-                await gateway.close()
-                await runner.cleanup()
-                if proc is not None and proc.poll() is None:
-                    proc.terminate()
-                    proc.wait()
-                store.clear_temp()
+                try:
+                    await gateway.close(flush=stopping)
+                    await runner.cleanup()
+                finally:
+                    if proc is not None and proc.poll() is None:
+                        proc.terminate()
+                        proc.wait()
+                    if store:
+                        store.clear_temp()

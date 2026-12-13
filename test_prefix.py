@@ -1,4 +1,5 @@
 """Loopback integration tests for the optional cold-slot checkpoint."""
+import asyncio
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock
 
@@ -12,6 +13,7 @@ class PrefixTests(IsolatedAsyncioTestCase):
         self.paths = []
         self.length = 1300
         self.failure = False
+        self.prompt = "rendered"
 
         async def backend(request):
             payload = await request.json()
@@ -19,7 +21,7 @@ class PrefixTests(IsolatedAsyncioTestCase):
             if request.path == "/apply-template":
                 if self.failure:
                     raise web.HTTPBadRequest()
-                return web.json_response({"prompt": "rendered"})
+                return web.json_response({"prompt": self.prompt})
             if request.path == "/tokenize":
                 return web.json_response({"tokens": list(range(self.length))})
             return web.json_response({"ok": True})
@@ -65,11 +67,52 @@ class PrefixTests(IsolatedAsyncioTestCase):
         self.assertEqual(len(self.paths), 2)
 
     async def test_restored_slot_is_not_primed(self):
+        self.g.store = object()
         self.payload["messages"][0]["content"] = "a"*5000
         self.g.checkpoint = AsyncMock(return_value=True)
         await self.send()
         self.g.checkpoint.assert_awaited_once()
         self.assertEqual(len(self.paths), 1)
+
+    def multipart(self):
+        self.g.prefix_checkpoint = "auto"
+        block = "a"*4096
+        self.payload = {"messages":[{"role":"system","content":"system"},
+                                    {"role":"user","content":[{"type":"text","text":block},
+                                                              {"type":"text","text":"b"*512}]}]}
+        self.prompt = "template" + block + "b"*512
+
+    async def test_auto_uses_rendered_boundary_and_preserves_body(self):
+        self.multipart()
+        await self.send()
+        self.assertEqual(self.paths[1][1]["content"], "template"+"a"*4096)
+        self.assertEqual(self.paths[2][1]["prompt"], list(range(1292)))
+        self.assertIsNone(self.g.pending_key)
+
+    async def test_ambiguous_boundary_and_small_window_skip_priming(self):
+        self.multipart()
+        self.prompt *= 2
+        await self.send()
+        self.g.slot_used = False
+        self.multipart()
+        self.g.context = 1500
+        await self.send()
+        self.assertNotIn("/completion", [p for p,_ in self.paths])
+
+    async def test_loading_holds_request_until_ready(self):
+        self.g.ready.clear()
+        sender = asyncio.create_task(self.send())
+        await asyncio.sleep(.05)
+        self.assertFalse(self.paths)
+        self.g.ready.set()
+        await asyncio.wait_for(sender, 2)
+
+    async def test_no_disk_cache_does_not_attempt_restore_or_export(self):
+        self.g.checkpoint = AsyncMock()
+        self.payload["messages"][0]["content"] = "a"*5000
+        await self.send()
+        self.g.checkpoint.assert_not_awaited()
+        self.assertIsNone(self.g.pending_key)
 
     async def test_disabled(self):
         self.g.prefix_checkpoint = 0

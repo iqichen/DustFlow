@@ -30,21 +30,66 @@ def model_id(cmd):
     return hashlib.sha256(json.dumps([version, cmd[cmd.index("-np"):]]).encode()).digest()
 
 
-def conversation(version, body):
-    # Only choose a candidate. llama.cpp verifies the actual token prefix.
+def chat_request(body):
     try:
         data = json.loads(body)
-        msgs = data["messages"]
-        user = next(m["content"] for m in msgs if m["role"] == "user")
-        if not isinstance(user, str) or not user.strip():
-            return None, False
-        eligible = len(body) >= 4096 and sum(
-            len(m["content"]) for m in msgs if isinstance(m.get("content"), str)
-        ) >= 4096
-        prefix = json.dumps([data.get("model"), user[:2048]], ensure_ascii=True)
-        return hmac.digest(version, prefix.encode(), "sha256").hex(), eligible
-    except (ValueError, KeyError, TypeError, StopIteration, AttributeError, IndexError):
+    except (ValueError, RecursionError):
+        return None
+    if (not isinstance(data, dict) or not data.get("cache_prompt", True)
+            or data.get("lora") or not isinstance(data.get("messages"), list)):
+        return None
+    for msg in data["messages"]:
+        if not isinstance(msg, dict):
+            return None
+        content = msg.get("content")
+        if content is None and msg.get("role") == "assistant" and msg.get("tool_calls"):
+            continue
+        if isinstance(content, str):
+            continue
+        if not isinstance(content, list) or not content or any(
+            not isinstance(p, dict) or p.get("type") != "text" or not isinstance(p.get("text"), str)
+            for p in content
+        ):
+            return None
+    return data
+
+
+def candidate(version, data):
+    """Choose a snapshot candidate only. The backend verifies the token prefix."""
+    if not data or data.get("store") is False:
         return None, False
+    msgs = data["messages"]
+    user = next((m["content"] for m in msgs if m.get("role") == "user"), None)
+    if not user:
+        return None, False
+    if isinstance(user, list):
+        # Qwen places environment data before the question. Bind *all* parts,
+        # and avoid exporting a large slot just for a one-shot greeting.
+        parts = [p["text"] for p in user]
+        if not any(t.strip() for t in parts):
+            return None, False
+        first = ["parts-v1", *parts]
+        history = any(m.get("role") == "assistant" for m in msgs)
+    else:
+        if not user.strip():
+            return None, False
+        first = user[:2048]  # preserve existing string-format snapshots
+        history = True
+    length = 0
+    for msg in msgs:
+        content = msg.get("content") or ""
+        length += len(content) if isinstance(content, str) else sum(len(p["text"]) for p in content)
+        if length >= 4096:
+            break
+    model = data.get("model")
+    if model is not None and not isinstance(model, str):
+        return None, False
+    prefix = json.dumps([model, first], ensure_ascii=True)
+    return hmac.digest(version, prefix.encode(), "sha256").hex(), history and length >= 4096
+
+
+def conversation(version, body):
+    return candidate(version, chat_request(body))
 
 
 def cache_key(version, body):

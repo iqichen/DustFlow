@@ -43,6 +43,21 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual((opts["context"], opts["kv"], opts["reasoning"], opts["mtp_tokens"]),
                          (65536, "q8_0", "on", 2))
         self.assertNotIn("effort", opts)
+        desktop = json.loads((dustflow.ROOT / "qwen.example.json").read_text(encoding="utf8"))
+        provider = desktop["modelProviders"]["openai"][0]
+        self.assertEqual(provider["id"], cfg["default"])
+        self.assertEqual(provider["baseUrl"], f"http://127.0.0.1:{cfg['port']}/v1")
+        self.assertEqual(provider["generationConfig"]["contextWindowSize"], opts["context"])
+        self.assertEqual(provider["capabilities"]["reasoning"]["defaultEffort"], "high")
+
+    def test_checkpoint_cli(self):
+        self.assertEqual(dustflow.checkpoint_value("auto"), "auto")
+        self.assertEqual(dustflow.checkpoint_value("0"), 0)
+        with patch("sys.argv", ["dustflow.py", "check", "--prefix-checkpoint", "4096"]), \
+                patch("dustflow.command", return_value=(1260, ["-c", "4096"])), \
+                patch("sys.stderr"):
+            with self.assertRaises(SystemExit):
+                dustflow.main()
 
     def test_profile_isolation(self):
         port, cmd = self.run_command()

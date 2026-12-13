@@ -6,3 +6,10 @@ models/
 *.gguf
 *.part
 .venv/
+.env
+*.dfc
+*.log
+*.tmp
+*.zip
+*.pyc
+.pytest_cache/
