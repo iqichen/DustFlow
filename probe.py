@@ -5,7 +5,7 @@ import time
 from urllib.request import Request, urlopen
 
 
-def probe(port, prompt, limit):
+def probe(port, prompt, limit, *, quiet=False):
     base = f"http://127.0.0.1:{port}/v1"
     with urlopen(base + "/models", timeout=5) as response:
         model = json.load(response)["data"][0]["id"]
@@ -34,11 +34,14 @@ def probe(port, prompt, limit):
                     if first is None:
                         first = time.monotonic() - start
                     output.append(text)
-    print(json.dumps(dict(model=model, first_visible_s=first,
+    result = dict(model=model, first_visible_s=first,
                           total_s=time.monotonic()-start, timings=timings,
-                          preview="".join(output)[:100]), ensure_ascii=True))
+                          preview="".join(output)[:100])
+    if not quiet:
+        print(json.dumps(result))
     if not "".join(output).strip():
         raise RuntimeError("No visible answer within the token limit")
+    return result
 
 
 def cache_prompts(interleave=False):

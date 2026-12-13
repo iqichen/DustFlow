@@ -1,4 +1,4 @@
-# DustFlow 1.0
+# DustFlow 1.0.1
 
 在 12 GB 或 16 GB 显存的 Windows 电脑上，通过 Qwen Code Desktop 使用本地 Qwen 模型。1.0 提供 Qwen4 35B 的单模型管线，实测设备为 RTX 5070 Ti Laptop 12 GB、32 GB 内存。16 GB 待实机验证，27B 暂缓。具体的显存预留、CPU 线程和功耗策略留给本机部署时调优。
 
@@ -6,11 +6,29 @@ Qwen Code Desktop → DustFlow（仅本机）→ llama.cpp。客户端和模型�
 
 **已部署用户**　双击 DustFlow.cmd 启动，打开 Qwen Code Desktop，选择 DustFlow Qwen4 35B · 高。双击 Stop.cmd 停止。用 `python dustflow.py status` 查看实际服务版本、模型、窗口和休眠状态。测试结果和取舍见 [开发记录](DEVELOPMENT.md)。
 
+## 柒尘与命令行调用
+
+从任意目录使用 DustFlow.cmd 的绝对路径，无需激活虚拟环境。以下示例在项目根目录运行。双击时不带参数，默认后台启动，成功后窗口自动关闭。
+
+~~~powershell
+.\DustFlow.cmd doctor --json
+.\DustFlow.cmd start --json
+.\DustFlow.cmd status --json
+.\DustFlow.cmd benchmark --json
+.\DustFlow.cmd restart --json
+.\DustFlow.cmd stop --json
+~~~
+
+- 柒尘直接调用 start 即可。首次等待模型就绪，重复调用同模型返回 changed=false，不会重复加载或唤醒休眠实例。要应用新配置用 restart，它会先检查配置和分片，再等待旧实例退出。stop 可重复调用。启动与停止每阶段默认等待 120 秒，可用 --timeout 调整。超时后先查 status，后台操作可能仍在进行。
+- 管理命令以及 list、check、--version 支持 --json。只解析标准输出的一条 JSON。进程退出码 0 表示命令成功，1 表示运行错误，2 表示参数错误。成功时含 ok、version、action，失败时含 ok=false、version 和 error。version 是调用端版本，server_version 才是运行中的服务版本。前台 serve 使用普通日志。
+- status 的 state 可能为 stopped、starting、ready、sleeping 或 unavailable。查询成功不代表已就绪。managed=false 且端口有服务时，请先手动退出旧实例，避免误停其他程序。doctor 检查本地配置、依赖导入、权重文件头和运行库路径，并返回 service 状态。它不会加载模型或验证显存容量。
+- benchmark 使用当前模型做一次短问答，返回 first_visible_s、total_s、timings 和 preview，会唤醒模型并改变缓存。仅在空闲时显式调用。自定义配置请在每条命令上都传 --config 和相同文件路径。
+
 ## 启动
 
 1. 本机使用 Windows、Python 3.12 和 [Windows CUDA b13171](https://github.com/ggml-org/llama.cpp/releases/tag/b13171)。将 llama-server 和配套动态库放在 runtime/ 下。在项目根目录执行一次 `python -m venv .venv` 和 `.\.venv\Scripts\python.exe -m pip install -r requirements.txt`。启动器会使用此环境。
 2. 将 example.json 复制为 local.json，保留需要的模型并修改 path 和 default。路径相对于配置文件所在目录，也可写绝对路径。分片模型只填第一片，所有分片放在同一目录。已存在 local.json 时直接编辑即可。
-3. 执行以下命令。双击 DustFlow.cmd 等同于启动默认模型。
+3. 执行以下命令。双击 DustFlow.cmd 在后台启动默认模型。serve 保留前台日志，供排查启动失败时使用。
 
 ~~~powershell
 python dustflow.py list
@@ -18,7 +36,7 @@ python dustflow.py check
 python dustflow.py serve
 ~~~
 
-看到 DustFlow 1.0.0 ready 后即可使用。网关启动后收到的推理请求会等待后端就绪。用 Stop.cmd 或 `python dustflow.py stop` 通知当前 Windows 会话中配置端口对应的 1.0 实例退出，等待当前推理和待保存的快照完成。使用自定义配置启动时，停止也要指定相同的 `--config`。Ctrl+C 可中断服务，可能丢失待保存进度。
+看到 DustFlow 1.0.1 ready 后即可使用。网关启动后收到的推理请求会等待后端就绪。用 Stop.cmd 或 `python dustflow.py stop` 通知当前 Windows 会话中配置端口对应的 1.0 实例退出，等待当前推理和待保存的快照完成。使用自定义配置启动时，停止也要指定相同的 `--config`。Ctrl+C 可中断服务，可能丢失待保存进度。
 
 服务连续空闲 15 分钟后自动卸载模型，进程和本机地址保留。下次推理请求会触发重新加载，首段正文需要额外等待。客户端仍需发送对话历史。运行库需支持 `--sleep-idle-seconds` 和 `--slot-save-path`。连接启动器显示的地址，后端日志中的随机端口供内部使用。
 

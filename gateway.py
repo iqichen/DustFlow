@@ -12,7 +12,8 @@ import time
 import aiohttp
 from aiohttp import web
 import win32event
-from dustflow import VERSION, stop_event
+from dustflow import VERSION
+from lifecycle import event_name
 from diskcache import Store, candidate, chat_request, exclusive, model_id, MIB
 
 HOST = "127.0.0.1"
@@ -305,7 +306,7 @@ async def serve(port, cmd, idle, root=None, *, prefix_checkpoint="auto", disk=Tr
             stopping = False
             try:
                 await web.TCPSite(runner, HOST, port).start()
-                event = win32event.CreateEvent(None, True, False, stop_event(port))
+                event = win32event.CreateEvent(None, True, False, event_name(port))
                 proc = subprocess.Popen(args, env={**os.environ, "LLAMA_API_KEY": token})
                 while proc.poll() is None:
                     if win32event.WaitForSingleObject(event, 0) == win32event.WAIT_OBJECT_0:

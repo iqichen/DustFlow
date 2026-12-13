@@ -1,8 +1,11 @@
 @echo off
-cd /d "%~dp0"
-if exist ".venv\Scripts\python.exe" (
-    ".venv\Scripts\python.exe" dustflow.py
-) else (
-    python dustflow.py
+setlocal
+set "PY=python"
+if exist "%~dp0.venv\Scripts\python.exe" set "PY=%~dp0.venv\Scripts\python.exe"
+if "%~1"=="" (
+    "%PY%" "%~dp0dustflow.py" start
+    if errorlevel 1 pause
+    exit /b
 )
-if errorlevel 1 pause
+"%PY%" "%~dp0dustflow.py" %*
+exit /b %errorlevel%

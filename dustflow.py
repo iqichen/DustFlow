@@ -10,7 +10,7 @@ import socket
 import subprocess
 import sys
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 ROOT = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
 IDLE_SECONDS = 15 * 60
@@ -99,7 +99,7 @@ def command(config, name=None):
         raise ValueError(f"unknown model {name}. Run dustflow.py list for available IDs.")
     profile = cfg["models"][name]
     path = config.parent / Path(os.path.expandvars(profile["path"])).expanduser()
-    size = check_model(path)
+    check_model(path)
     exe = "llama-server.exe" if os.name == "nt" else "llama-server"
     server = ROOT / "runtime" / exe
     if not server.is_file():
@@ -107,7 +107,7 @@ def command(config, name=None):
     if not server:
         raise FileNotFoundError("install llama-server in runtime/ or PATH")
     port = cfg.get("port", 1260)
-    print(f"{name} | {size / 2**30:.2f} GiB | http://{HOST}:{port}/v1", flush=True)
+
     cmd = [str(server), "-m", str(path.resolve()), "--alias", name,
            "--host", HOST, "--port", str(port), "--no-ui", "--no-mmproj",
            "--cors-origins", f"http://{HOST}:{port}", "-np", "1", "--fit", "on",
@@ -119,41 +119,21 @@ def checkpoint_value(value):
     return "auto" if value == "auto" else int(value)
 
 
-def stop_event(port):
-    return rf"Local\DustFlow-stop-{port}"
-
-
-def stop(port):
-    import win32event
-    import pywintypes
-    try:
-        event = win32event.OpenEvent(win32event.EVENT_MODIFY_STATE, False, stop_event(port))
-    except pywintypes.error as exc:
-        if exc.winerror == 2:
-            raise ValueError(f"No DustFlow 1.0 instance on port {port}") from exc
-        raise
-    win32event.SetEvent(event)
-    print(f"Stopping DustFlow on port {port} after the current request.")
-
-
-def status(port):
-    from urllib.request import build_opener, ProxyHandler
-    base = f"http://{HOST}:{port}"
-    local = build_opener(ProxyHandler({}))
-    with local.open(base + "/props", timeout=4) as r:
-        props = json.load(r)
-        version = r.headers.get("X-DustFlow-Version", "unknown")
-    with local.open(base + "/v1/models", timeout=4) as r:
-        model = json.load(r)["data"][0]["id"]
-    ctx = props.get("default_generation_settings", {}).get("n_ctx", "?")
-    state = "sleeping" if props.get("is_sleeping") else "ready"
-    print(f"DustFlow {version} | {base}/v1 | {model} | context {ctx} | {state}")
+def output(action, **data):
+    result = dict(ok=True, version=VERSION, action=action, **data)
+    if "--json" in sys.argv:
+        print(json.dumps(result))
+    else:
+        print(f"DustFlow {VERSION} | {action} | " + " | ".join(f"{k}={v}" for k,v in data.items()))
+    return 0
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", action="store_true", help="single JSON result for management commands")
+    parser.add_argument("--timeout", type=int, default=120, help="startup or shutdown wait, seconds")
     parser.add_argument("--version", action="version", version=f"DustFlow {VERSION}")
-    parser.add_argument("action", nargs="?", default="serve", choices=["list", "check", "serve", "status", "stop"])
+    parser.add_argument("action", nargs="?", default="serve", choices=["list", "check", "serve", "status", "stop", "start", "restart", "doctor", "benchmark"])
     parser.add_argument("model", nargs="?")
     parser.add_argument("--config", type=Path, default=ROOT / "local.json")
     parser.add_argument("--prefix-checkpoint", type=checkpoint_value, default="auto", metavar="auto|N",
@@ -161,25 +141,46 @@ def main():
     parser.add_argument("--no-disk-cache", action="store_true", help="use memory only for slot caching")
     args = parser.parse_args()
     config = args.config.resolve()
-    if args.action in ("stop", "status"):
-        port = load_config(config).get("port", 1260)
-        (stop if args.action == "stop" else status)(port)
-        return 0
-    if args.action == "list":
+    action = args.action
+    if args.timeout < 1:
+        parser.error("--timeout must be positive")
+    if action == "serve" and args.json:
+        parser.error("use start --json for background service control")
+    if action == "list":
         cfg = load_config(config)
-        for name in cfg["models"]:
-            print("*" if name == cfg["default"] else " ", name)
-        return 0
+        return output(action, default=cfg["default"], models=list(cfg["models"]))
+    if action in ("stop", "status", "benchmark"):
+        import lifecycle
+        port = load_config(config).get("port", 1260)
+        if action == "stop":
+            lifecycle.stop(port, args.timeout)
+        state = lifecycle.inspect_service(port)
+        if action == "benchmark":
+            if not state["managed"] or state["state"] not in ("ready", "sleeping"):
+                raise RuntimeError("Start DustFlow before running benchmark")
+            from probe import probe
+            metrics = probe(port, "Reply only with OK.", 256, quiet=True)
+            return output(action, **metrics)
+        return output(action, **state)
     port, cmd = command(config, args.model)
     if args.prefix_checkpoint not in ("auto", 0):
         context = int(cmd[cmd.index("-c") + 1])
         if not 512 <= args.prefix_checkpoint <= context - 512:
             parser.error("--prefix-checkpoint must leave at least 512 tokens on each side")
-    if args.action == "check":
-        import gateway  # Check the same dependencies as serve without loading a model.
-        print(f"DustFlow {VERSION} | prefix: {args.prefix_checkpoint} | disk cache: {not args.no_disk_cache}")
-        print(subprocess.list2cmdline(cmd))
-        return 0
+    if action != "serve":
+        import gateway
+        import lifecycle
+        model = cmd[cmd.index("--alias")+1]
+        if action in ("start", "restart"):
+            if action == "restart":
+                lifecycle.stop(port, args.timeout)
+            return output(action, **lifecycle.start(port, config, model, args))
+        info = dict(model=model, context=int(cmd[cmd.index("-c")+1]),
+                    prefix=args.prefix_checkpoint, disk_cache=not args.no_disk_cache)
+        if action == "doctor":
+            return output(action, **info, python=sys.version.split()[0],
+                          backend=cmd[0], service=lifecycle.inspect_service(port))
+        return output(action, **info, command=subprocess.list2cmdline(cmd))
     with socket.socket() as sock:
         if os.name == "nt":
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -208,6 +209,15 @@ if __name__ == "__main__":
         except KeyboardInterrupt:
             sys.exit(child.wait())
     try:
+        if "--json" in sys.argv and "--version" in sys.argv:
+            sys.exit(output("version"))
         sys.exit(main())
-    except (OSError, ValueError, KeyError, TypeError, ImportError) as error:
+    except SystemExit as error:
+        if error.code == 2 and "--json" in sys.argv:
+            print(json.dumps(dict(ok=False, version=VERSION, error="Invalid arguments")))
+        raise
+    except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError) as error:
+        if "--json" in sys.argv:
+            print(json.dumps(dict(ok=False, version=VERSION, error=str(error))))
+            sys.exit(1)
         sys.exit(f"DustFlow: {error}")
