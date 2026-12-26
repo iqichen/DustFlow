@@ -54,6 +54,7 @@ class LauncherTests(unittest.TestCase):
             threads=8, batch_threads=20, mtp_tokens=2,
         ))
         desktop = json.loads((dustflow.ROOT / "qwen.example.json").read_text(encoding="utf8"))
+        self.assertIs(desktop["ui"]["enableFollowupSuggestions"], False)
         provider = desktop["modelProviders"]["openai"][0]
         self.assertEqual(provider["id"], cfg["default"])
         self.assertEqual(provider["baseUrl"], f"http://127.0.0.1:{cfg['port']}/v1")
@@ -76,6 +77,24 @@ class LauncherTests(unittest.TestCase):
                 patch("sys.stderr"):
             with self.assertRaises(SystemExit):
                 dustflow.main()
+
+    def test_check_backend_aliases(self):
+        import gateway
+        _, cmd = self.run_command()
+        with patch("sys.argv", ["dustflow.py", "check", "--json", "--config", str(self.config)]), \
+                patch("dustflow.shutil.which", return_value="llama-server"), patch("builtins.print") as log, \
+                patch("gateway.socket.socket") as sock:
+            sock.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 50001)
+            dustflow.main()
+            info = json.loads(log.call_args.args[0])
+            args = gateway.backend_command(cmd, disk=True)
+            self.assertEqual(info["command"], dustflow.subprocess.list2cmdline(args))
+            self.assertEqual(info["model"], "a")
+            self.assertIn("--alias a,a-compact ", info["command"])
+            self.assertIn("--slot-save-path", args)
+            plain = gateway.backend_command(cmd, disk=False)
+            self.assertNotIn("--slot-save-path", plain)
+            self.assertEqual(gateway.backend_command(plain, disk=False), plain)
 
     def test_profile_isolation(self):
         port, cmd = self.run_command()

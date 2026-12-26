@@ -262,7 +262,8 @@ def main():
         if action == "doctor":
             return output(action, **info, python=sys.version.split()[0],
                           backend=cmd[0], service=lifecycle.inspect_service(port))
-        return output(action, **info, command=subprocess.list2cmdline(cmd))
+        backend = gateway.backend_command(cmd, disk=not args.no_disk_cache)
+        return output(action, **info, command=subprocess.list2cmdline(backend))
     with socket.socket() as sock:
         if os.name == "nt":
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)

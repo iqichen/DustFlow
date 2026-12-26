@@ -54,6 +54,9 @@
     ]
   },
   "compactionModel": "qwen4-35b-compact",
+  "ui": {
+    "enableFollowupSuggestions": false
+  },
   "tools": {
     "truncateToolOutputThreshold": 12500
   }

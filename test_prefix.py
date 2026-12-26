@@ -64,6 +64,23 @@ class PrefixTests(IsolatedAsyncioTestCase):
         self.assertEqual(await r.json(), {"ok":True})
         self.assertEqual(self.paths[-1], (CHAT, self.payload))
 
+    async def test_prime_metrics_and_request_limits(self):
+        with patch("builtins.print") as log, patch("gateway.time.time_ns", return_value=1798282572384123456):
+            await self.send()
+            self.payload.update(max_completion_tokens=123)
+            await self.send()
+            self.payload.update(max_completion_tokens="private", max_tokens=True)
+            await self.send()
+        cold, warm, invalid = [json.loads(c.args[0]) for c in log.call_args_list]
+        self.assertEqual(cold["started_at_ms"], 1798282572384)
+        self.assertEqual(cold["primed_tokens"], 512)
+        self.assertGreaterEqual(cold["prime_ms"], 0)
+        self.assertIsNone(cold["max_tokens"])
+        self.assertEqual(warm["max_tokens"], 123)
+        self.assertEqual((warm["prime_ms"], warm["primed_tokens"]), (0, 0))
+        self.assertIsNone(invalid["max_tokens"])
+        self.assertNotIn("private", str(invalid))
+
     async def test_first_only_and_reprime_after_idle(self):
         await self.send()
         await self.send()
@@ -141,6 +158,8 @@ class PrefixTests(IsolatedAsyncioTestCase):
         log.assert_called_once()
         line = log.call_args.args[0]
         self.assertEqual(json.loads(line)["model"], "sample-compact")
+        self.assertEqual(json.loads(line)["max_tokens"], 20000)
+        self.assertEqual(json.loads(line)["primed_tokens"], 0)
         self.assertNotIn("private", line)
 
     async def test_partial_sse_reaches_client_before_event_completes(self):

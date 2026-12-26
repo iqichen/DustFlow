@@ -84,6 +84,8 @@ class ChatMetrics:
         self.queued = None
         self.pending = bytearray()
         self.fields = dict(request_id=secrets.token_hex(8), model=model, queue_ms=None,
+                           started_at_ms=time.time_ns() // 1_000_000, max_tokens=None,
+                           prime_ms=0, primed_tokens=0,
                            snapshot_ms=0, ttft_ms=None, prompt_tokens=None, cached_tokens=None,
                            completion_tokens=None, finish_reason=None, cancelled=False)
 
@@ -236,6 +238,7 @@ class Gateway:
             }, timeout=120) as r:
                 r.raise_for_status()
                 await r.read()
+                return n
         except (aiohttp.ClientError, TimeoutError, ValueError, TypeError, KeyError, AttributeError) as exc:
             print(f"DustFlow prefix: skipped ({type(exc).__name__})", flush=True)
 
@@ -441,6 +444,12 @@ class Gateway:
         read = request.method == "GET"
         body = await request.read()
         data = decode_chat(body) if metrics else None
+        if data:
+            limit = data.get("max_tokens")
+            if type(limit) is not int:
+                limit = data.get("max_completion_tokens")
+            if type(limit) is int:
+                metrics.fields["max_tokens"] = limit
         if data and data.get("model") == self.model + "-compact":
             # Native alias, same slot. Never export, restore or prime a summary.
             metrics.fields["model"] = self.model + "-compact"
@@ -478,7 +487,11 @@ class Gateway:
                 if metrics:
                     metrics.fields["snapshot_ms"] = round((time.monotonic() - snapshot) * 1000)
                 if data and self.prefix_checkpoint and not self.slot_used:
-                    await self.prime_prefix(data)
+                    started = time.monotonic()
+                    primed = await self.prime_prefix(data)
+                    if primed:
+                        metrics.fields["prime_ms"] = round((time.monotonic() - started) * 1000)
+                        metrics.fields["primed_tokens"] = primed
                 if request.transport is None or request.transport.is_closing():
                     raise web.HTTPBadRequest(text="Client disconnected")
                 if inference:
@@ -531,24 +544,35 @@ class Gateway:
                     self.last = time.monotonic()
 
 
+def cache_root(root):
+    return Path(root) if root else Path(os.environ["LOCALAPPDATA"]) / "DustFlow" / "cache-v2"
+
+
+def backend_command(cmd, *, disk, root=None):
+    """Build the same private server command for check and serve."""
+    args = cmd.copy()
+    with socket.socket() as s:
+        s.bind((HOST, 0))
+        args[args.index("--port")+1] = str(s.getsockname()[1])
+    if "--alias" in args:
+        index = args.index("--alias") + 1
+        name = args[index].split(",")[0]
+        args[index] = f"{name},{name}-compact"
+    if disk:
+        args += ["--slot-save-path", str(cache_root(root))]
+    return args
+
+
 async def serve(port, cmd, idle, root=None, *, prefix_checkpoint="auto", disk=True,
                 cache_limit=None, log_dir=None):
     if disk:
-        root = Path(root) if root else Path(os.environ["LOCALAPPDATA"]) / "DustFlow" / "cache-v2"
+        root = cache_root(root)
     log_dir = Path(log_dir or LOGS_DIR)
     with (exclusive(root) if disk else nullcontext()):
         store = Store(root, limit=cache_limit or LIMIT) if disk else None
         version = model_id(cmd) if disk else b""
-        with socket.socket() as s:
-            s.bind((HOST, 0))
-            backend = s.getsockname()[1]
-        args = cmd.copy()
-        args[args.index("--port")+1] = str(backend)
-        if "--alias" in args:
-            index = args.index("--alias") + 1
-            args[index] += "," + args[index] + "-compact"
-        if store:
-            args += ["--slot-save-path", str(store.root)]
+        args = backend_command(cmd, disk=disk, root=root)
+        backend = args[args.index("--port")+1]
         token = secrets.token_hex(32)
         async with aiohttp.ClientSession(
             f"http://{HOST}:{backend}", headers={"Authorization": "Bearer " + token},
