@@ -18,7 +18,15 @@ def rotate_log(directory, name):
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{name}.log"
     if path.exists():
-        path.replace(directory / f"{name}.prev.log")
+        target = directory / f"{name}.prev.log"
+        for attempt in range(20):
+            try:
+                path.replace(target)
+                break
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.1)
     return path
 
 

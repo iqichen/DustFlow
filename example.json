@@ -7,22 +7,59 @@
   "prefix_checkpoint": "auto",
   "models": {
     "qwen4-35b": {
-      "path": "../../model/Qwen4-35B-A3B/Qwen4-35B-A3B-abliterated-UD-Q3_K_XL-00001-of-00002.gguf",
+      "path": "../../model/Qwen4-35B-A3B/Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-IQ4_XS-00001-of-00002.gguf",
       "options": {
         "context": 98304,
         "kv": "q8_0",
-        "reserve_mib": 800,
-        "cache_mib": 3072,
-        "ctx_checkpoints": 8,
+        "reserve_mib": 600,
+        "cache_mib": 1024,
+        "ctx_checkpoints": 6,
         "checkpoint_min_step": 8192,
         "ubatch": 1024,
         "reasoning": "on",
+        "effort": "high",
         "reasoning_preserve": false,
-        "reasoning_budget": 2048,
+        "reasoning_budget": 2560,
         "reasoning_budget_message": "Time to conclude. Use the evidence already gathered. Choose the next concrete action or give a concise final answer. Do not repeat previous analysis.",
         "threads": 8,
         "batch_threads": 20,
         "mtp_tokens": 2
+      }
+    },
+    "ornith-9b": {
+      "path": "../../model/Ornith-1.5-9B/Ornith-1.5-9B-uncensored.Q6_K.gguf",
+      "options": {
+        "context": 65536,
+        "kv": "q8_0",
+        "reserve_mib": 1024,
+        "cache_mib": 1024,
+        "ctx_checkpoints": 4,
+        "checkpoint_min_step": 8192,
+        "ubatch": 1024,
+        "reasoning": "on",
+        "reasoning_preserve": false,
+        "reasoning_budget": 768,
+        "reasoning_budget_message": "Time to conclude. Use the search results already gathered and give a concise answer with exact links or next search query.",
+        "threads": 8,
+        "batch_threads": 16
+      }
+    },
+    "gemma-12b": {
+      "path": "../../model/Gemma-4-12B/gemma-4-12b-heretic-Q4_K_M.gguf",
+      "options": {
+        "context": 65536,
+        "kv": "q8_0",
+        "reserve_mib": 1024,
+        "cache_mib": 1024,
+        "ctx_checkpoints": 4,
+        "checkpoint_min_step": 8192,
+        "ubatch": 1024,
+        "reasoning": "on",
+        "reasoning_preserve": false,
+        "reasoning_budget": 512,
+        "reasoning_budget_message": "Time to conclude. Output the concise search tool call or final verified resource list now.",
+        "threads": 8,
+        "batch_threads": 16
       }
     }
   }

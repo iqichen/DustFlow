@@ -18,16 +18,14 @@
     "openai": [
       {
         "id": "qwen4-35b",
-        "name": "DustFlow Qwen4 35B",
+        "name": "Qwen4 35B Swift",
         "baseUrl": "http://127.0.0.1:1260/v1",
         "envKey": "DUSTFLOW_LOCAL_KEY",
         "capabilities": {
           "reasoning": {
             "profile": "openai-effort",
             "efforts": [
-              "low",
-              "high",
-              "xhigh"
+              "high"
             ],
             "defaultEffort": "high"
           }
@@ -41,13 +39,61 @@
       },
       {
         "id": "qwen4-35b-compact",
-        "name": "DustFlow Qwen4 35B Compact",
+        "name": "Qwen4 35B Swift Compact",
         "baseUrl": "http://127.0.0.1:1260/v1",
         "envKey": "DUSTFLOW_LOCAL_KEY",
         "generationConfig": {
           "contextWindowSize": 98304,
           "samplingParams": {
             "max_tokens": 20000
+          }
+        }
+      },
+      {
+        "id": "ornith-9b",
+        "name": "Ornith 1.5 9B",
+        "baseUrl": "http://127.0.0.1:1260/v1",
+        "envKey": "DUSTFLOW_LOCAL_KEY",
+        "generationConfig": {
+          "contextWindowSize": 65536,
+          "samplingParams": {
+            "max_tokens": 4096
+          }
+        }
+      },
+      {
+        "id": "ornith-9b-compact",
+        "name": "Ornith 1.5 9B Compact",
+        "baseUrl": "http://127.0.0.1:1260/v1",
+        "envKey": "DUSTFLOW_LOCAL_KEY",
+        "generationConfig": {
+          "contextWindowSize": 65536,
+          "samplingParams": {
+            "max_tokens": 12288
+          }
+        }
+      },
+      {
+        "id": "gemma-12b",
+        "name": "Gemma 4 12B",
+        "baseUrl": "http://127.0.0.1:1260/v1",
+        "envKey": "DUSTFLOW_LOCAL_KEY",
+        "generationConfig": {
+          "contextWindowSize": 65536,
+          "samplingParams": {
+            "max_tokens": 4096
+          }
+        }
+      },
+      {
+        "id": "gemma-12b-compact",
+        "name": "Gemma 4 12B Compact",
+        "baseUrl": "http://127.0.0.1:1260/v1",
+        "envKey": "DUSTFLOW_LOCAL_KEY",
+        "generationConfig": {
+          "contextWindowSize": 65536,
+          "samplingParams": {
+            "max_tokens": 12288
           }
         }
       }

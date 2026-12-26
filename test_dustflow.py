@@ -43,9 +43,9 @@ class LauncherTests(unittest.TestCase):
         opts = cfg["models"][cfg["default"]]["options"]
         self.assertEqual(cfg["cache_limit_mib"], 8192)
         self.assertEqual(opts, dict(
-            context=98304, kv="q8_0", reserve_mib=800, cache_mib=3072,
-            ctx_checkpoints=8, checkpoint_min_step=8192, ubatch=1024,
-            reasoning="on", reasoning_preserve=False, reasoning_budget=2048,
+            context=98304, kv="q8_0", reserve_mib=600, cache_mib=1024,
+            ctx_checkpoints=6, checkpoint_min_step=8192, ubatch=1024,
+            reasoning="on", effort="high", reasoning_preserve=False, reasoning_budget=2560,
             reasoning_budget_message=(
                 "Time to conclude. Use the evidence already gathered. "
                 "Choose the next concrete action or give a concise final answer. "
