@@ -58,6 +58,6 @@
     "enableFollowupSuggestions": false
   },
   "tools": {
-    "truncateToolOutputThreshold": 12500
+    "truncateToolOutputThreshold": 8192
   }
 }

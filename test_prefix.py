@@ -4,9 +4,9 @@ import json
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
-from aiohttp import ClientSession, web
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from gateway import ChatMetrics, CHAT, Gateway, VERSION, is_auxiliary_request
+from gateway import ChatMetrics, CHAT, Gateway, VERSION, backend_session, is_auxiliary_request
 
 
 class PrefixTests(IsolatedAsyncioTestCase):
@@ -47,7 +47,7 @@ class PrefixTests(IsolatedAsyncioTestCase):
         server = TestServer(upstream)
         await server.start_server()
         self.addAsyncCleanup(server.close)
-        client = ClientSession(base_url=server.make_url("/"))
+        client = backend_session(server.port, "test")
         self.addAsyncCleanup(client.close)
         self.g = Gateway(client, None, b"test", 1800, prefix_checkpoint=512, model="sample")
         self.addAsyncCleanup(self.g.close)
@@ -63,6 +63,9 @@ class PrefixTests(IsolatedAsyncioTestCase):
         r = await self.client.post(CHAT, json=self.payload)
         self.assertEqual(await r.json(), {"ok":True})
         self.assertEqual(self.paths[-1], (CHAT, self.payload))
+
+    async def test_backend_disables_connection_reuse(self):
+        self.assertTrue(self.g.client.connector.force_close)
 
     async def test_prime_metrics_and_request_limits(self):
         with patch("builtins.print") as log, patch("gateway.time.time_ns", return_value=1798282572384123456):

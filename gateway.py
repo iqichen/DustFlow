@@ -563,6 +563,15 @@ def backend_command(cmd, *, disk, root=None):
     return args
 
 
+def backend_session(port, token):
+    # Avoid reusing a connection the local server closed while idle.
+    return aiohttp.ClientSession(
+        f"http://{HOST}:{port}", headers={"Authorization": "Bearer " + token},
+        connector=aiohttp.TCPConnector(force_close=True),
+        timeout=aiohttp.ClientTimeout(total=None, sock_connect=5),
+    )
+
+
 async def serve(port, cmd, idle, root=None, *, prefix_checkpoint="auto", disk=True,
                 cache_limit=None, log_dir=None):
     if disk:
@@ -574,10 +583,7 @@ async def serve(port, cmd, idle, root=None, *, prefix_checkpoint="auto", disk=Tr
         args = backend_command(cmd, disk=disk, root=root)
         backend = args[args.index("--port")+1]
         token = secrets.token_hex(32)
-        async with aiohttp.ClientSession(
-            f"http://{HOST}:{backend}", headers={"Authorization": "Bearer " + token},
-            timeout=aiohttp.ClientTimeout(total=None, sock_connect=5),
-        ) as client:
+        async with backend_session(backend, token) as client:
             gateway = Gateway(client, store, version, idle, prefix_checkpoint, int(cmd[cmd.index("-c")+1]),
                               model=cmd[cmd.index("--alias")+1] if "--alias" in cmd else "",
                               cache_mib=int(cmd[cmd.index("--cache-ram")+1]) if "--cache-ram" in cmd else None)
