@@ -3,7 +3,7 @@
   "port": 1260,
   "idle_minutes": 30,
   "disk_cache": true,
-  "cache_limit_mib": 4096,
+  "cache_limit_mib": 8192,
   "prefix_checkpoint": "auto",
   "models": {
     "qwen4-35b": {
@@ -12,9 +12,14 @@
         "context": 98304,
         "kv": "q8_0",
         "reserve_mib": 800,
-        "cache_mib": 2048,
+        "cache_mib": 3072,
+        "ctx_checkpoints": 8,
+        "checkpoint_min_step": 8192,
         "ubatch": 1024,
         "reasoning": "on",
+        "reasoning_preserve": false,
+        "reasoning_budget": 2048,
+        "reasoning_budget_message": "Time to conclude. Use the evidence already gathered. Choose the next concrete action or give a concise final answer. Do not repeat previous analysis.",
         "threads": 8,
         "batch_threads": 20,
         "mtp_tokens": 2

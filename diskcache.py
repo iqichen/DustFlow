@@ -23,12 +23,16 @@ def model_id(cmd):
     return hashlib.sha256(json.dumps([version, cmd[cmd.index("-np"):]]).encode()).digest()
 
 
-def chat_request(body):
+def decode_chat(body):
     try:
         data = json.loads(body)
     except (ValueError, RecursionError):
         return None
-    if (not isinstance(data, dict) or not data.get("cache_prompt", True)
+    return data if isinstance(data, dict) else None
+
+
+def cacheable_chat(data):
+    if (not data or not data.get("cache_prompt", True)
             or data.get("lora") or not isinstance(data.get("messages"), list)):
         return None
     for msg in data["messages"]:
@@ -82,7 +86,7 @@ def candidate(version, data):
 
 
 def conversation(version, body):
-    return candidate(version, chat_request(body))
+    return candidate(version, cacheable_chat(decode_chat(body)))
 
 
 def cache_key(version, body):
@@ -123,13 +127,20 @@ class Store:
     def exists(self, key):
         return self.path(key).is_file()
 
+    def size(self, key) -> int:
+        try:
+            return self.path(key).stat().st_size
+        except (OSError, ValueError):
+            return 0
+
     def touch(self, key):
         try:
             os.utime(self.path(key), None)
         except FileNotFoundError:
             pass
 
-    def commit(self, key):
+    def commit(self, key) -> bool:
+        self.last_evicted = []
         try:
             if not self.pending.is_file() or not 0 < self.pending.stat().st_size < self.limit:
                 return False
@@ -148,14 +159,17 @@ class Store:
             except FileNotFoundError:
                 continue  # A concurrent prune can race with status.
 
-    def prune(self):
+    def prune(self) -> list[str]:
+        self.last_evicted = []
         remaining = self.limit
         now = time.time()
         for path, stat in sorted(self._entries(), key=lambda item: item[1].st_mtime, reverse=True):
             if now - stat.st_mtime > TTL or stat.st_size > remaining:
                 path.unlink(missing_ok=True)
+                self.last_evicted.append(path.stem)
             else:
                 remaining -= stat.st_size
+        return self.last_evicted
 
     def stats(self):
         sizes = [stat.st_size for _, stat in self._entries()]

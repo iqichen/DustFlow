@@ -461,3 +461,57 @@ DustFlow.cmd 无参后台启动，有参透传给管理 CLI。柒尘使用 start
 - **配置与日志体系**：`local.json` 新增 `idle_minutes`（默认 30，0 禁用）、`disk_cache`、`cache_limit_mib`、`prefix_checkpoint`；`effort` 补齐 `xhigh`；后台网关与后端输出统一落盘至 `logs/dustflow.log` 与 `logs/backend.log`（自动轮转 `.prev.log`），启动失败直接回传日志关键尾行。
 - **聚合状态与工程健壮性**：新增 `GET /dustflow/status` 返回状态、模型、上下文、忙碌态、休眠倒计时与缓存统计；退出时 `proc.wait(timeout=10)` 超时强杀防僵死；辅助短请求不误触发主对话提前导出；保持标准英文 CLI 输出（`--json` 契约完全兼容）。
 - **柒尘联动**：`qichen` 同步更新 35B 上下文为 96K、优先直连 `/dustflow/status` 实现毫秒级无子进程轮询、「打开日志」对齐 `DustFlow\logs`，并在启动/切换模型成功后同步写入 `~/.qwen/settings.json` 顶层活动模型。
+
+### 2026-12-13 · DustFlow 1.4.0 长上下文缓存重构与 61K 真机验收
+
+针对用户反馈「96K 上下文用到 ~50% 后 Qwen Desktop 掉至 ~1 t/s 几乎不可用」，排查 44 分钟真实会话 `logs/backend.log` 确认：底层纯生成速度 `tg` 在 48K–65K 仍有 45.9–63.7 t/s，真正根因是混合循环模型默认 `--ctx-checkpoints 32` 使单条 45K–65K 缓存膨胀至 1510–1791 MiB，与 Qwen Desktop 交替插入的 4K–6.8K 副请求叠加击穿 `--cache-ram 2048` 引发反复驱逐，且 `gateway.py` 旧版 `RECENT_CHATS=3` 假温命中跳过了 SSD 恢复，导致每轮被迫从零重算 34K–58K token（41–64 秒）并引发客户端断连取消。
+
+#### 1.4.0 改动摘要
+
+- **后端参数白名单与配置**（`dustflow.py`、`local.json`、`example.json`）：保留 96K Q8 MTP 2，新增 `ctx_checkpoints`、`checkpoint_min_step`、`load_mode`、`reasoning_preserve` 校验；默认调为 `cache_mib=3072`、`ctx_checkpoints=8`、`checkpoint_min_step=8192`、`cache_limit_mib=8192`。
+- **真实驱逐感知与缓存状态机**（`gateway.py`、`diskcache.py`）：`llama-server` 日志实时转发并在检测到 `removing oldest entry` 时通知网关（`/dustflow/status` 新增 `cache.ram_evictions`）；新增活动槽 `active_key` 与字节预算淘汰，取代盲目 `RECENT_CHATS=3`；`Store.prune()` 同步清理 `self.saved` 防止删盘后误跳过保存；`QUIET_SECONDS=10`、`SAVE_INTERVAL=180`、动态磁盘剩余空间保护；开启 `handler_cancellation=True` 并在客户端断连时立即关闭上游连接并清除活动槽状态。
+
+#### 61K 真机长短交替与强制驱逐验收（隔离端口与临时缓存）
+
+| 阶段 | 上下文 / 行为 | TTFT | 后端重算 / 恢复 | RAM 驱逐 / SSD 恢复 | 剩余 VRAM / RAM (MiB) |
+| --- | --- | ---: | --- | ---: | ---: |
+| 加载就绪 | 96K Q8 `cache=3072, cp=8` | 14.11 s | — | 0 / 0 | 365 / 13564 |
+| A1 冷启动 | 60,681 token（62% 窗口） | 84.82 s | 60,663 tok（715.5 t/s，tg 47.7 t/s） | 0 / 0 | 285 / 3449 |
+| B1 → A2 返回 | 插入 6K 短请求后返回 61K | **1.20 s** | RAM 命中（A1 快照仅 1281.8 MiB / 4 ckpt） | 0 / 0 | — |
+| B2 → A3 返回 | 再插 7K 短请求后返回 61K | **2.16 s** | RAM 命中，精确召回暗语 | 0 / 0 | 454 / 2221 |
+| 3×12K 洪泛 → A4 | 强制打满 3072 MiB 触发驱逐后返回 61K | **5.26 s** | SSD 恢复 + 仅补算 349 tok（tg 66.5 t/s） | 1 / 1 | 313 / **569** |
+
+**结论与新发现**：60 项单测全绿（零警告）。`ctx_checkpoints=8` 将 61K 快照从旧版 ~1.7 GiB 压至 1.28 GiB，主+双短零驱逐且返回 TTFT 1.2–2.2 秒；强制驱逐后网关可靠触发 SSD 恢复，TTFT 仅 5.26 秒（对比全量重算 84.8 秒提速 ~16 倍）。需注意 3072 MiB 缓存完全打满时系统可用 RAM 最低降至 569 MiB，若日常多应用并行内存吃紧可将 `cache_mib` 微调回 `2560`。
+
+### 2026-12-13 · 2 小时复杂任务复盘与三模型（Heretic v3 / SC117 GSQ-RCO）对照切换
+
+在 DustFlow 1.4.0 上进行 2 小时真实复杂任务（98 个请求，10K→75K），缓存命中 95%–98%、平均生成 61.6 t/s、4 次 SSD 恢复全部成功，但第二轮因 `high` 档内部思考 4 次顶满 `max_tokens=8192` 被硬截断导致卡顿 15 分钟。查证 Qwen4-35B-A3B 原生仅支持 `off/low/high/xhigh`，故在 `local.json` 新增 `reasoning_budget=4096` 防止思考挤占正文与工具输出空间。
+
+同条件（96K Q8、`cache_mib=3072`、`ctx_checkpoints=8`、`mtp_tokens=2`、`reasoning_budget=4096`）实机对照三款破甲权重（复用经 SHA-256 逐字节核验一致的 `10.73 GiB` 分片 2）：
+
+| 模型（分片 1 体积） | 加载 | 13.2K 后剩余 RAM / VRAM | 13.2K 预填充 / 生成 / MTP 接受率 | 检索/逻辑/工具 |
+| --- | ---: | ---: | ---: | --- |
+| 原 `SC117 UD-Q3_K_XL` (18.03 GiB) | 13.53 s | 5427 / 349 MiB | 626.1 / 61.3 t/s / 83.0% | 3/3（逻辑思考 677 字） |
+| `SC117 GSQ-RCO-IQ3_XXS` (14.47 GiB) | 11.91 s | 9690 / 278 MiB | 823.8 / 66.4 t/s / 83.1% | 3/3（逻辑思考 960 字） |
+| **`Heretic v3 GSQ-RCO-IQ3_S` (15.47 GiB，现主力)** | **11.44 s** | **8731 / 293 MiB** | **770.1 / 66.2 t/s / 91.1%** | **3/3（逻辑思考 376 字）** |
+
+**决策**：按用户确认删除旧 `SC117 UD-Q3_K_XL`（释放 18.03 GiB），以 `Heretic v3 GSQ-RCO-IQ3_S` 为默认 `qwen4-35b`（多留 +3.2 GiB 内存、MTP 接受率 91.1%、思考最干练），保留 `SC117 GSQ-RCO-IQ3_XXS` 作为 `qwen4-35b-sc117` 备用。
+
+### 2026-12-13 · DustFlow 1.5.0 防上下文腐化与单轮卡死治理
+
+基于 `Heretic v3` 29 分钟 Typora 实战复盘（69K–76K 下两次顶满 `max_tokens=8192` 耗时 8.5 分钟，压缩至 19K 后 7 轮每轮 78–439 tokens 一次修好），并实机验证 `llama-server b13171` 的 `--reasoning-budget` 与 `--reasoning-budget-message` 在 Qwen4 `high` 档下 100% 生效后，升级至 **DustFlow 1.5.0** 落地 B 档防卡死方案：
+
+- **前后端错位窗口**：后端 `local.json` / `example.json` 保持 `98304`（96K）兜底防爆窗；客户端 `~/.qwen/settings.json`（已备份 `.20261213-2326.bak`）与 `qwen.example.json` 调至 `contextWindowSize=65536`（让客户端在 ~45K 主动提前压缩，避开 35B 在 65K–76K 的注意力发散区）。
+- **思考与输出双封顶 + 优雅收尾**：`dustflow.py` 白名单新增 `reasoning_budget_message`（映射 `--reasoning-budget-message`）；默认配置调为 `reasoning_budget=2048` + 收尾引导提示，客户端 `max_tokens` 同步降至 `4096`，单轮最坏耗时减半。
+- **验证**：60 项单测通过，服务重启至 `1.5.0` 并通过联机短测。`reasoning_preserve=false` 留作下一阶段单独对照验证，避免与本轮改动混淆归因。
+- **二阶段精调（2026-12-14）**：首轮 1.5.0 实战（99 任务，均速 `61.7 t/s`，单轮最坏降至 `58.8s`）发现 Qwen Desktop 在 `65536` 下实际逼近 `65K–73K` 才触发压缩。隔离实测 `Heretic v3` 开启 `--no-reasoning-preserve` 后，三轮多轮对话前缀复用率仍达 **99.9%**（`7175/7179`、`7239/7243`），且干净剥离历史思考噪声。据此启用 `reasoning_preserve=false`。当时把客户端调至 49152，关于该设置会在 45K–50K 压缩的推断已撤回，见下文。
+
+### 2026-12-26 · Qwen Desktop 0.31.0 压缩与输出预算
+
+五轮真实会话有 369 个工具返回、15 次输出恰好 4096。原日志未保存 finish_reason。七次 token_limit 压缩均报告成功，七份历史摘要均缺少闭合的 state_snapshot，其中一份以工具调用开头。正常主对话缓存复用率 94.70%，13 次未对应主对话消息的满输出受跟踪请求仅 9.58%。未发现后端上下文溢出。
+
+- 本机 `chunk-CPLDXFMC.js:100,103,105` 中，当前窗口的默认门槛为 `min(0.85 × 窗口, 窗口 − 20000 − 13000)`。98304 对应 65304，49152 对应 16152。实际触发估计值 65905–68207。前后端保持 98304、Q8 KV、单槽、MTP 2。
+- OpenAI 适配器 `chunk-N2V62WHN.js:3` 和 `chunk-4PJGV6F5.js:3` 取配置与请求预算的较小值。普通输出上限 4096。顶层 `compactionModel` 指向独立提供商条目 `qwen4-35b-compact`，显式设 20000，与客户端摘要预算一致。隔离测试中省略该上限会继承 4096。llama-server 原生逗号别名共用已加载权重，摘要跳过磁盘存取和前缀预热，仍可能引起 RAM 前缀重算。
+- `tools.truncateToolOutputThreshold` 从默认 25000 字符减半至 12500，接近五轮返回的 P95（12745 字符）。保留行数和批量默认值。用户级 `~/.qwen/QWEN.md` 引导按需读取、精简搜索、分段写入与阶段交付。
+- 网关每条聊天请求记录一行 JSON。queue_ms 含就绪和锁等待，snapshot_ms 计同步导出与恢复路径，ttft_ms 从请求开始计至首个非空正文、推理或工具增量，非流式只能在完整响应时测得。缺失用量或结束原因记 null。原始流先转发，再旁路读取元数据。
+- 隔离短测通过测试代理将首轮报告输入设为 66000 来触发真实客户端压缩。实机摘要请求上限 20000，输出 422 tokens 后正常停止，落盘摘要闭合且下一轮带回测试事实。未做真实长任务压力验证。后续看首个交付前压缩次数、摘要完整性、重复读取、总耗时和取消率。

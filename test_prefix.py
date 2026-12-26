@@ -1,11 +1,12 @@
 """Loopback integration tests for the optional cold-slot checkpoint."""
 import asyncio
+import json
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
-from gateway import CHAT, Gateway, VERSION, is_auxiliary_request
+from gateway import ChatMetrics, CHAT, Gateway, VERSION, is_auxiliary_request
 
 
 class PrefixTests(IsolatedAsyncioTestCase):
@@ -18,6 +19,13 @@ class PrefixTests(IsolatedAsyncioTestCase):
         async def backend(request):
             payload = await request.json()
             self.paths.append((request.path, payload))
+            if payload.get("stream"):
+                response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await response.prepare(request)
+                await response.write(b'data: {"cho')
+                await self.resume.wait()
+                await response.write(b'ices":[{"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+                return response
             if request.path == "/apply-template":
                 if self.failure:
                     raise web.HTTPBadRequest()
@@ -75,17 +83,19 @@ class PrefixTests(IsolatedAsyncioTestCase):
         starting = await self.status()
         self.assertEqual(starting, dict(version=VERSION, model="sample", context=65536,
                                         state="starting", busy=False, idle_seconds=1800,
-                                        idle_remaining_s=None, cache={"enabled": False}))
+                                        idle_remaining_s=None, cache={"enabled": False, "ram_evictions": 0}))
         self.g.ready.set()
         self.g.store = Mock()
         self.g.store.stats.return_value = dict(entries=2, size_mib=3.0, limit_mib=4096.0)
+        self.g.on_ram_eviction()
         async with self.g.lock:
             ready = await asyncio.wait_for(self.status(), 2)
         self.assertEqual(ready["state"], "ready")
         self.assertTrue(ready["busy"])
         self.assertTrue(0 < ready["idle_remaining_s"] <= 1800)
         self.assertEqual(ready["cache"], dict(enabled=True, entries=2, size_mib=3.0,
-                                             limit_mib=4096.0, saves=0, restores=0, last_event=None))
+                                             limit_mib=4096.0, saves=0, restores=0, last_event=None,
+                                             ram_evictions=1))
         self.sleeping = True
         sleeping = await self.status()
         self.assertEqual(sleeping["state"], "sleeping")
@@ -108,11 +118,127 @@ class PrefixTests(IsolatedAsyncioTestCase):
         self.g.checkpoint = AsyncMock()
         self.g.last = self.g.started_at
         self.g.schedule("main")
+        self.g.active_key = "main"
         self.payload["max_tokens"] = 64
         await asyncio.wait_for(self.send(), 2)
         self.g.checkpoint.assert_not_awaited()
         self.assertIsNone(self.g.writer)
         self.assertIsNone(self.g.pending_key)
+        self.assertIsNone(self.g.active_key)
+
+    async def test_compact_forwards_unchanged_without_slot_io(self):
+        self.g.store = Mock()
+        self.g.checkpoint = AsyncMock()
+        self.g.schedule("main")
+        self.payload.update(model="sample-compact", max_tokens=20000)
+        self.payload["messages"][0]["content"] = "private" * 1000
+        with patch("builtins.print") as log:
+            await self.send()
+        self.assertEqual(len(self.paths), 1)
+        self.g.checkpoint.assert_not_awaited()
+        self.assertIsNone(self.g.pending_key)
+        self.assertIsNone(self.g.active_key)
+        log.assert_called_once()
+        line = log.call_args.args[0]
+        self.assertEqual(json.loads(line)["model"], "sample-compact")
+        self.assertNotIn("private", line)
+
+    async def test_partial_sse_reaches_client_before_event_completes(self):
+        self.g.prefix_checkpoint = 0
+        self.resume = asyncio.Event()
+        self.payload.update(model="sample-compact", cache_prompt=False, stream=True)
+        with patch("builtins.print") as log:
+            response = await self.client.post(CHAT, json=self.payload)
+            try:
+                first = await asyncio.wait_for(response.content.readexactly(11), 2)
+                self.assertEqual(first, b'data: {"cho')
+            finally:
+                self.resume.set()
+            self.assertEqual(await response.read(), b'ices":[{"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+        log.assert_called_once()
+        fields = json.loads(log.call_args.args[0])
+        self.assertEqual(fields["model"], "sample-compact")
+        self.assertEqual(fields["finish_reason"], "stop")
+
+    async def test_cancel_in_queue_logged_once(self):
+        request = Mock(method="POST", path=CHAT, headers={}, read=AsyncMock(return_value=b"{}"))
+        with patch("builtins.print") as log:
+            async with self.g.lock:
+                task = asyncio.create_task(self.g.handle(request))
+                await asyncio.sleep(0)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        log.assert_called_once()
+        fields = json.loads(log.call_args.args[0])
+        self.assertTrue(fields["cancelled"])
+        self.assertIsNotNone(fields["queue_ms"])
+        self.assertIsNone(fields["ttft_ms"])
+
+    def test_metrics_fragmented_sse(self):
+        stats = ChatMetrics("sample")
+        events = (b'data: {"choices":[{"delta":{"role":"assistant"}}]}\r\n\r\n'
+                  b'data: {"choices":[{"delta":{"reasoning_content":"secret"}}]}\n\n'
+                  b'data: {"choices":[{"finish_reason":"length"}]}\n\n'
+                  b'data: {"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":4,'
+                  b'"prompt_tokens_details":{"cached_tokens":42}}}\n\ndata: [DONE]\n\n')
+        for byte in events:
+            stats.observe(bytes([byte]), True)
+        with patch("builtins.print") as log:
+            stats.finish()
+        log.assert_called_once()
+        line = log.call_args.args[0]
+        self.assertNotIn("secret", line)
+        fields = json.loads(line)
+        self.assertEqual(fields["finish_reason"], "length")
+        self.assertEqual(fields["cached_tokens"], 42)
+        self.assertEqual(fields["prompt_tokens"], 50)
+        self.assertEqual(fields["completion_tokens"], 4)
+        self.assertIsNotNone(fields["ttft_ms"])
+        self.assertFalse(fields["cancelled"])
+
+    def test_metrics_nonstream_and_invalid_data(self):
+        stats = ChatMetrics("sample")
+        stats.observe(b'data: broken\n', True)
+        stats.observe(b'{"choices":[{"message":{"content":"secret"},', False)
+        stats.observe(b'"finish_reason":"stop"}],"usage":{"completion_tokens":3}}', False)
+        with patch("builtins.print") as log:
+            stats.finish()
+        line = log.call_args.args[0]
+        self.assertNotIn("secret", line)
+        self.assertEqual(json.loads(line)["finish_reason"], "stop")
+        self.assertEqual(json.loads(line)["completion_tokens"], 3)
+
+    async def test_disconnect_closes_upstream_and_clears_slot(self):
+        async def chunks():
+            yield b"data"
+
+        request = Mock(method="POST", path=CHAT, headers={}, query={}, read=AsyncMock(return_value=b"{}"))
+        request.transport.is_closing.return_value = False
+        self.g.prefix_checkpoint = 0
+        self.g.idle = 0
+        self.g.client = MagicMock()
+        for method in ("prepare", "write", "write_eof"):
+            with self.subTest(method=method), patch("gateway.web.StreamResponse") as response:
+                self.g.active_key = "main"
+                context = MagicMock()
+                self.g.client.request.return_value = context
+                upstream = context.__aenter__.return_value
+                upstream.status = 200
+                upstream.headers = {}
+                upstream.content = Mock()
+                upstream.content.iter_any.return_value = chunks()
+                stream = response.return_value
+                stream.prepare, stream.write, stream.write_eof = AsyncMock(), AsyncMock(), AsyncMock()
+                getattr(stream, method).side_effect = ConnectionResetError()
+                with patch("builtins.print") as log:
+                    self.assertIs(await self.g.handle(request), stream)
+                log.assert_called_once()
+                self.assertTrue(json.loads(log.call_args.args[0])["cancelled"])
+                context.__aexit__.assert_awaited_once()
+                self.assertIsNone(self.g.active_key)
+                self.assertFalse(self.g.active_inference)
+                self.assertIsNone(self.g.pending_key)
 
     def test_auxiliary_boundaries(self):
         self.payload["max_tokens"] = 64
@@ -134,7 +260,8 @@ class PrefixTests(IsolatedAsyncioTestCase):
         self.assertEqual(len(self.paths), 2)
 
     async def test_restored_slot_is_not_primed(self):
-        self.g.store = object()
+        self.g.store = Mock()
+        self.g.store.size.return_value = 0
         self.payload["messages"][0]["content"] = "a"*5000
         self.g.checkpoint = AsyncMock(return_value=True)
         await self.send()

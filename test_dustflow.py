@@ -41,14 +41,31 @@ class LauncherTests(unittest.TestCase):
     def test_example_profile(self):
         cfg = dustflow.load_config(dustflow.ROOT / "example.json")
         opts = cfg["models"][cfg["default"]]["options"]
-        self.assertEqual((opts["context"], opts["kv"], opts["reasoning"], opts["mtp_tokens"]),
-                         (98304, "q8_0", "on", 2))
-        self.assertNotIn("effort", opts)
+        self.assertEqual(cfg["cache_limit_mib"], 8192)
+        self.assertEqual(opts, dict(
+            context=98304, kv="q8_0", reserve_mib=800, cache_mib=3072,
+            ctx_checkpoints=8, checkpoint_min_step=8192, ubatch=1024,
+            reasoning="on", reasoning_preserve=False, reasoning_budget=2048,
+            reasoning_budget_message=(
+                "Time to conclude. Use the evidence already gathered. "
+                "Choose the next concrete action or give a concise final answer. "
+                "Do not repeat previous analysis."
+            ),
+            threads=8, batch_threads=20, mtp_tokens=2,
+        ))
         desktop = json.loads((dustflow.ROOT / "qwen.example.json").read_text(encoding="utf8"))
         provider = desktop["modelProviders"]["openai"][0]
         self.assertEqual(provider["id"], cfg["default"])
         self.assertEqual(provider["baseUrl"], f"http://127.0.0.1:{cfg['port']}/v1")
+        self.assertEqual(provider["generationConfig"]["contextWindowSize"], 98304)
         self.assertEqual(provider["generationConfig"]["contextWindowSize"], opts["context"])
+        compact = desktop["modelProviders"]["openai"][1]
+        self.assertEqual(compact["id"], provider["id"] + "-compact")
+        self.assertEqual(desktop["compactionModel"], compact["id"])
+        self.assertEqual(compact["baseUrl"], provider["baseUrl"])
+        self.assertEqual(compact["generationConfig"]["contextWindowSize"], opts["context"])
+        self.assertEqual(compact["generationConfig"]["samplingParams"]["max_tokens"], 20000)
+        self.assertEqual(provider["generationConfig"]["samplingParams"]["max_tokens"], 4096)
         self.assertEqual(provider["capabilities"]["reasoning"]["defaultEffort"], "high")
 
     def test_checkpoint_cli(self):
@@ -81,6 +98,26 @@ class LauncherTests(unittest.TestCase):
         for value in (True, -1, 4, "2"):
             with self.assertRaises(ValueError):
                 dustflow.options({"mtp_tokens": value})
+
+    def test_cache_and_loading_options(self):
+        for name in ("ctx_checkpoints", "checkpoint_min_step"):
+            for value in (0, 8192):
+                self.assertEqual(dustflow.options({name: value}), ["--" + name.replace("_", "-"), str(value)])
+            for value in (True, -1, 1.5, "8"):
+                with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                    dustflow.options({name: value})
+        for mode in ("auto", "none", "mmap", "mlock", "mmap+mlock", "dio"):
+            self.assertEqual(dustflow.options({"load_mode": mode}), ["--load-mode", mode])
+        self.assertEqual(dustflow.options({"reasoning_preserve": True}), ["--reasoning-preserve"])
+        self.assertEqual(dustflow.options({"reasoning_preserve": False}), ["--no-reasoning-preserve"])
+        self.assertEqual(dustflow.options({"reasoning_budget_message": "Stop now."}),
+                         ["--reasoning-budget-message", "Stop now."])
+        for opt in ({"load_mode": "unknown"}, {"load_mode": True}, {"reasoning_preserve": 0},
+                    {"reasoning_preserve": 1}, {"reasoning_preserve": "false"},
+                    {"reasoning_budget_message": ""}, {"reasoning_budget_message": "   "},
+                    {"reasoning_budget_message": 123}):
+            with self.subTest(opt=opt), self.assertRaises(ValueError):
+                dustflow.options(opt)
 
     def test_invalid_options(self):
         for opt in ({"host": "0.0.0.0"}, {"context": -1}, {"threads": True}, {"kv": "unknown"}):

@@ -20,6 +20,7 @@ class DiskCacheTests(unittest.TestCase):
     def test_atomic_plaintext_commit_and_stats(self):
         store = self.store
         path = store.path(self.key)
+        self.assertEqual(store.size(self.key), 0)
         self.assertEqual(path, self.root / (self.key + ".slot"))
         path.write_bytes(b"old")
         data = b"prefix" + bytes(MIB)
@@ -30,6 +31,7 @@ class DiskCacheTests(unittest.TestCase):
             self.assertTrue(store.commit(self.key))
             replace.assert_called_once_with(store.pending, path)
         self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(store.size(self.key), len(data))
         self.assertFalse(store.pending.exists())
         self.assertEqual(store.stats(), {"entries": 1, "size_mib": 1.0, "limit_mib": 4096.0})
 
@@ -71,9 +73,11 @@ class DiskCacheTests(unittest.TestCase):
             p = self.store.path(ch * 64)
             p.write_bytes(bytes(20))
             os.utime(p, (now-age, now-age))
-        self.store.prune()
+        self.assertEqual(self.store.prune(), ["c"*64])
         self.assertFalse(self.store.path("c"*64).exists())
-        Store(self.root, limit=30)
+        self.store.limit = 30
+        self.assertEqual(self.store.prune(), [self.key])
+        self.assertEqual(self.store.last_evicted, [self.key])
         self.assertFalse(self.store.path(self.key).exists())
         self.assertTrue(self.store.path("b"*64).exists())
 
@@ -181,6 +185,98 @@ class SchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(g.warm["a"])
         self.assertNotIn("b", g.warm)
 
+    async def test_backend_log_preserves_bytes_and_reports_eviction(self):
+        import asyncio
+        from io import BytesIO
+        from unittest.mock import Mock
+        from gateway import forward_log
+
+        raw = (b"unchanged \xff\r\nmaking room for prompt cache entry, "
+               b"removing oldest entry (size = 1600.25 MiB)\nlast")
+        log, gateway = BytesIO(), Mock()
+        loop = asyncio.get_running_loop()
+        await asyncio.to_thread(forward_log, BytesIO(raw), log, loop, gateway)
+        self.assertEqual(log.getvalue(), raw)
+        gateway.on_ram_eviction.assert_called_once_with(1600.25)
+
+    def test_ram_budget_and_ambiguous_eviction(self):
+        from gateway import Gateway
+        g = Gateway(None, None, b"test", 0, cache_mib=3072)
+        g.remember("old", True, 1600 * MIB)
+        g.remember("new", True, 1600 * MIB)
+        self.assertEqual(g.warm, {"new": True})
+        self.assertEqual(g.ram_sizes, {"new": 1600 * MIB})
+        g.active_key = "new"
+        g.remember("short", False, 100 * MIB)
+        g.remember("other", True, 1024 * MIB)
+        g.on_ram_eviction(1024)
+        self.assertEqual(g.warm, {"new": True})
+        self.assertEqual(g.ram_evictions, 1)
+
+    async def test_backend_eviction_restores_recent_chat(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from aiohttp import ClientSession, web
+        from gateway import CHAT, Gateway
+
+        paths = []
+        async def backend(request):
+            paths.append(request.path_qs)
+            return web.json_response({"ok": True})
+
+        app = web.Application()
+        app.router.add_post("/{path:.*}", backend)
+        payload = {"messages": [{"role": "user", "content": "x"*5000}]}
+        key = cache_key(b"test", json.dumps(payload).encode())
+        with TemporaryDirectory() as tmp:
+            store = Store(tmp)
+            store.path(key).write_bytes(b"snapshot")
+            async with TestServer(app) as server, ClientSession(base_url=server.make_url("/")) as client:
+                g = Gateway(client, store, b"test", 0, prefix_checkpoint=0)
+                g.saved[key] = time.monotonic()
+                proxy = web.Application()
+                proxy.router.add_post(CHAT, g.handle)
+                async with TestClient(TestServer(proxy)) as caller:
+                    g.active_key = key
+                    async def send(data):
+                        async with caller.post(CHAT, json=data) as response:
+                            self.assertEqual(await response.json(), {"ok": True})
+
+                    await send(payload)
+                    await send({"messages": [{"role": "user", "content": "hi"}]})
+                    self.assertTrue(g.warm[key])
+                    g.on_ram_eviction()
+                    await send(payload)
+                    self.assertEqual(g.active_key, key)
+                    await g.close()
+        self.assertEqual(paths, [CHAT, CHAT, "/slots/0?action=restore", CHAT])
+
+    async def test_pruned_snapshot_can_be_saved_again(self):
+        from contextlib import asynccontextmanager
+        from unittest.mock import AsyncMock, Mock
+        from gateway import Gateway
+
+        with TemporaryDirectory() as tmp:
+            store = Store(tmp, limit=10)
+            old, new = "a"*64, "b"*64
+            @asynccontextmanager
+            async def post(url, **kwargs):
+                store.pending.write_bytes(b"snapshot")
+                yield Mock(read=AsyncMock())
+
+            g = Gateway(Mock(post=post), store, b"test", 0)
+            await g.checkpoint(old, "save")
+            os.utime(store.path(old), (1, 1))
+            await g.checkpoint(new, "save")
+            self.assertNotIn(old, g.saved)
+            self.assertIn(new, g.saved)
+            store.path(new).unlink()
+            g.schedule(new)
+            async with g.lock:
+                await g.before_chat(old)
+            await g.close()
+            self.assertTrue(store.exists(new))
+            self.assertEqual(g.cache_saves, 3)
+
     async def test_background_save_releases_slot_and_protects_staging_file(self):
         import asyncio
         from contextlib import asynccontextmanager
@@ -246,6 +342,9 @@ class SchedulingTests(unittest.IsolatedAsyncioTestCase):
             with patch("gateway.shutil.disk_usage") as usage:
                 usage.return_value.free = 1024 * MIB - 1
                 await g.checkpoint("a"*64, "save", exported=exported)
+                usage.return_value.free = 2048 * MIB
+                with patch.object(g.store, "size", return_value=1600 * MIB):
+                    await g.checkpoint("a"*64, "save")
             g.client.post.assert_not_called()
             self.assertTrue(exported.is_set() and g.stage_free.is_set())
 

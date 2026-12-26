@@ -10,7 +10,7 @@ import socket
 import subprocess
 import sys
 
-VERSION = "1.3.0"
+VERSION = "1.5.0"
 ROOT = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
 DEFAULT_IDLE_MINUTES = 30
@@ -60,6 +60,7 @@ def options(values):
         "context": "-c", "threads": "-t", "batch_threads": "-tb",
         "cpu_moe": "--n-cpu-moe", "ubatch": "-ub",
         "reserve_mib": "--fit-target", "cache_mib": "--cache-ram",
+        "ctx_checkpoints": "--ctx-checkpoints", "checkpoint_min_step": "--checkpoint-min-step",
         "reasoning_budget": "--reasoning-budget",
     }
     args = []
@@ -71,10 +72,17 @@ def options(values):
             args.extend(["-ctk", value, "-ctv", value, "-fa", "on"])
         elif key == "reasoning" and value in ("on", "off", "auto"):
             args.extend(["--reasoning", value])
+        elif key == "reasoning_preserve" and type(value) is bool:
+            args.append("--reasoning-preserve" if value else "--no-reasoning-preserve")
+        elif key == "reasoning_budget_message" and type(value) is str and value.strip():
+            args.extend(["--reasoning-budget-message", value])
+        elif key == "load_mode" and value in ("auto", "none", "mmap", "mlock", "mmap+mlock", "dio"):
+            args.extend(["--load-mode", value])
         elif key == "effort" and value in ("minimal", "low", "medium", "high", "xhigh"):
             args.extend(["--reasoning-effort", value])
         elif key in flags and type(value) is int and value >= (
-            0 if key in ("cpu_moe", "cache_mib", "reasoning_budget") else 1
+            0 if key in ("cpu_moe", "cache_mib", "reasoning_budget",
+                         "ctx_checkpoints", "checkpoint_min_step") else 1
         ):
             args.extend([flags[key], str(value)])
         else:
@@ -105,6 +113,27 @@ def check_model(path):
     return sum(p.stat().st_size for p in parts)
 
 
+def resolve_server():
+    exe = "llama-server.exe" if os.name == "nt" else "llama-server"
+    override = os.environ.get("DUSTFLOW_LLAMA_DIR")
+    if override:
+        directory = Path(os.path.expandvars(override)).expanduser()
+        if not directory.is_absolute():
+            raise ValueError("DUSTFLOW_LLAMA_DIR must be an absolute path")
+        server = directory / exe
+        if not server.is_file():
+            raise FileNotFoundError(f"llama-server not found: {server}")
+        return server.resolve()
+    if os.name == "nt":
+        server = Path(r"D:\Env\llama.cpp") / exe
+        if server.is_file():
+            return server.resolve()
+    found = shutil.which(exe)
+    if found:
+        return Path(found).resolve()
+    raise FileNotFoundError(f"{exe} not found. Set DUSTFLOW_LLAMA_DIR or add it to PATH.")
+
+
 def command(config, name=None, *, cfg=None):
     if cfg is None:
         cfg = load_config(config)
@@ -114,12 +143,7 @@ def command(config, name=None, *, cfg=None):
     profile = cfg["models"][name]
     path = config.parent / Path(os.path.expandvars(profile["path"])).expanduser()
     check_model(path)
-    exe = "llama-server.exe" if os.name == "nt" else "llama-server"
-    server = ROOT / "runtime" / exe
-    if not server.is_file():
-        server = shutil.which(exe)
-    if not server:
-        raise FileNotFoundError("install llama-server in runtime/ or PATH")
+    server = resolve_server()
     port = cfg.get("port", 1260)
 
     cmd = [str(server), "-m", str(path.resolve()), "--alias", name,

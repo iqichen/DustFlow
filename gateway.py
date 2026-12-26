@@ -1,12 +1,15 @@
 """Loopback streaming gateway. Serialize inference and checkpoint operations on slot 0."""
 import asyncio
 from contextlib import nullcontext
+import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
 import subprocess
+import threading
 import time
 
 import aiohttp
@@ -14,18 +17,42 @@ from aiohttp import web
 import win32event
 from dustflow import VERSION, LOGS_DIR
 from lifecycle import event_name, rotate_log
-from diskcache import Store, candidate, chat_request, exclusive, model_id, MIB, LIMIT
+from diskcache import Store, candidate, cacheable_chat, decode_chat, exclusive, model_id, MIB, LIMIT
 
 HOST = "127.0.0.1"
 CHAT = "/v1/chat/completions"
 READ = {"/dustflow/status", "/health", "/v1/models", "/models", "/props"}
 WRITE = {CHAT, "/v1/completions", "/v1/responses", "/v1/embeddings",
          "/completion", "/tokenize", "/detokenize", "/apply-template"}
-SAVE_INTERVAL = 60
-QUIET_SECONDS = 3
-# With 768 MiB of prompt cache, three other chats evicted the original
-# even at ~830 tokens each. This estimates residency, not cache validity.
+SAVE_INTERVAL = 180
+QUIET_SECONDS = 10
+# Fallback for profiles without an explicit RAM budget.
 RECENT_CHATS = 3
+EVICTION = re.compile(rb"removing oldest entry \(size = ([0-9.]+) MiB\)")
+
+
+def forward_log(pipe, log, loop, gateway):
+    for line in pipe:
+        if log is not None:
+            try:
+                log.write(line)
+                log.flush()
+            except OSError as exc:
+                # Keep draining stdout so a full disk cannot stall inference.
+                print(f"DustFlow: backend log write failed ({exc})", flush=True)
+                log = None
+        if b"removing oldest entry" in line:
+            match = EVICTION.search(line)
+            try:
+                size = float(match[1]) if match else None
+            except ValueError:
+                size = None
+            loop.call_soon_threadsafe(gateway.on_ram_eviction, size)
+
+
+def message_length(message):
+    content = message.get("content") or ""
+    return len(content) if isinstance(content, str) else sum(len(part["text"]) for part in content)
 
 
 def is_auxiliary_request(data):
@@ -34,9 +61,7 @@ def is_auxiliary_request(data):
     messages = data.get("messages")
     if not isinstance(messages, list) or len(messages) != 1:
         return False
-    content = messages[0].get("content") or ""
-    length = len(content) if isinstance(content, str) else sum(len(part["text"]) for part in content)
-    return length < 1500
+    return message_length(messages[0]) < 1500
 
 
 def shared_block(data):
@@ -51,8 +76,72 @@ def shared_block(data):
     return parts[0]["text"]
 
 
+class ChatMetrics:
+    """Observe a copy of each forwarded SSE line. Never log request or response text."""
+
+    def __init__(self, model):
+        self.start = time.monotonic()
+        self.queued = None
+        self.pending = bytearray()
+        self.fields = dict(request_id=secrets.token_hex(8), model=model, queue_ms=None,
+                           snapshot_ms=0, ttft_ms=None, prompt_tokens=None, cached_tokens=None,
+                           completion_tokens=None, finish_reason=None, cancelled=False)
+
+    def elapsed(self):
+        return round((time.monotonic() - self.start) * 1000)
+
+    def observe(self, chunk, sse):
+        if not sse:
+            self.pending.extend(chunk)
+            return
+        for part in chunk.splitlines(keepends=True):
+            self.pending.extend(part)
+            if part.endswith((b"\n", b"\r")):
+                if self.pending.startswith(b"data:"):
+                    self.event(self.pending[5:])
+                self.pending.clear()
+
+    def event(self, raw):
+        try:
+            event = json.loads(raw)
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(event, dict):
+            return
+        choices = event.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            choice = choices[0]
+            delta = choice.get("delta") or choice.get("message")
+            if (self.fields["ttft_ms"] is None and isinstance(delta, dict)
+                    and any(delta.get(k) for k in ("content", "reasoning_content", "tool_calls"))):
+                self.fields["ttft_ms"] = self.elapsed()
+            reason = choice.get("finish_reason")
+            if reason in ("stop", "length", "tool_calls", "function_call", "content_filter"):
+                self.fields["finish_reason"] = reason
+        usage = event.get("usage")
+        if isinstance(usage, dict):
+            details = usage.get("prompt_tokens_details")
+            cached = details.get("cached_tokens") if isinstance(details, dict) else usage.get("cached_tokens")
+            for key, value in (("prompt_tokens", usage.get("prompt_tokens")),
+                               ("completion_tokens", usage.get("completion_tokens")),
+                               ("cached_tokens", cached)):
+                if type(value) is int:
+                    self.fields[key] = value
+
+    def finish(self):
+        if self.queued is not None and self.fields["queue_ms"] is None:
+            self.fields["queue_ms"] = round((time.monotonic() - self.queued) * 1000)
+        if self.pending:
+            self.event(self.pending[5:] if self.pending.startswith(b"data:") else self.pending)
+        try:
+            print(json.dumps(dict(self.fields, total_ms=self.elapsed()), separators=(",", ":")), flush=True)
+        except OSError:
+            pass  # A failed log write must not break a completed response.
+
+
 class Gateway:
-    def __init__(self, client, store, version, idle, prefix_checkpoint="auto", context=65536, model=""):
+    def __init__(self, client, store, version, idle, prefix_checkpoint="auto", context=65536,
+                 model="", cache_mib=None):
         self.client = client
         self.store = store
         self.version = version
@@ -71,6 +160,10 @@ class Gateway:
         self.stage_free.set()
         self.last = 0
         self.warm = {}
+        self.active_key = None
+        self.cache_mib = cache_mib
+        self.ram_sizes = {}
+        self.ram_evictions = 0
         self.saved = {}
         self.pending = None
         self.pending_key = None
@@ -87,6 +180,8 @@ class Gateway:
                     response.raise_for_status()
                     props = await response.json()
                     state = "sleeping" if props.get("is_sleeping") else "ready"
+                    if state == "sleeping" and not self.lock.locked():
+                        self.reset_slot()
             except (aiohttp.ClientError, OSError, ValueError, AttributeError, TimeoutError, RuntimeError):
                 state = "unavailable"
         remaining = None
@@ -98,6 +193,7 @@ class Gateway:
             cache = dict(enabled=True, **stats,
                          saves=self.cache_saves, restores=self.cache_restores,
                          last_event=self.last_cache_event)
+        cache["ram_evictions"] = self.ram_evictions
         return web.json_response(dict(version=VERSION, state=state, model=self.model,
                                       context=self.context, busy=self.lock.locked(),
                                       idle_seconds=self.idle, idle_remaining_s=remaining, cache=cache),
@@ -143,13 +239,53 @@ class Gateway:
         except (aiohttp.ClientError, TimeoutError, ValueError, TypeError, KeyError, AttributeError) as exc:
             print(f"DustFlow prefix: skipped ({type(exc).__name__})", flush=True)
 
-    def remember(self, identity, eligible):
+    def reset_slot(self):
+        self.active_key = None
+        self.slot_used = False
+        self.warm.clear()
+        self.ram_sizes.clear()
+        self.cancel_pending()
+
+    def forget(self, key):
+        self.warm.pop(key, None)
+        self.ram_sizes.pop(key, None)
+
+    def on_ram_eviction(self, evicted_mib=None):
+        self.ram_evictions += 1
+        oldest = next((k for k in self.warm if k != self.active_key), None)
+        self.forget(oldest)
+        # Backend logs carry no identity. A large entry may belong to any long chat.
+        if evicted_mib is not None and evicted_mib >= 256:
+            for key in list(self.warm):
+                if key != self.active_key and self.warm[key]:
+                    self.forget(key)
+
+    def trim_ram(self):
+        if self.cache_mib is None:
+            if len(self.warm) > RECENT_CHATS:
+                self.forget(next(iter(self.warm)))
+            return
+        total = sum(self.ram_sizes.values())
+        while self.warm and (not self.cache_mib or total > self.cache_mib * MIB):
+            oldest = next(iter(self.warm))
+            total -= self.ram_sizes[oldest]
+            self.forget(oldest)
+
+    def remember(self, identity, eligible, size_bytes=None):
         if identity is None:
             return
         previous = self.warm.pop(identity, False)
         self.warm[identity] = previous or eligible
-        if len(self.warm) > RECENT_CHATS:
-            del self.warm[next(iter(self.warm))]
+        self.ram_sizes[identity] = size_bytes or self.ram_sizes.get(identity, 256 * MIB)
+        self.trim_ram()
+
+    def recently_saved(self, key):
+        if key not in self.saved:
+            return False
+        if time.monotonic() - self.saved[key] < SAVE_INTERVAL and self.store.exists(key):
+            return True
+        del self.saved[key]
+        return False
 
     def cancel_pending(self):
         if self.pending:
@@ -163,7 +299,7 @@ class Gateway:
         old = self.pending_key
         self.cancel_pending()
         if (is_auxiliary_request(data) or self.closing or not old or not identity or old == identity
-                or old in self.saved or (self.writer and not self.writer.done())):
+                or self.recently_saved(old) or (self.writer and not self.writer.done())):
             return
         exported = asyncio.Event()
         self.writer = asyncio.create_task(self.checkpoint(old, "save", exported=exported))
@@ -190,7 +326,7 @@ class Gateway:
                 self.schedule(key)
                 return
             self.cancel_pending()
-            if key not in self.saved:
+            if not self.recently_saved(key):
                 await self.checkpoint(key, "save")
 
         timer = asyncio.get_running_loop().call_later(QUIET_SECONDS, start)
@@ -205,7 +341,7 @@ class Gateway:
             self.cancel_pending()
         if self.writer:
             await self.writer
-        if flush and key and key not in self.saved:
+        if flush and key and not self.recently_saved(key):
             await self.checkpoint(key, "save")
 
     async def checkpoint(self, key, action, *, exported=None):
@@ -234,7 +370,8 @@ class Gateway:
             async with (self.lock if exported is None else nullcontext()):
                 await self.stage_free.wait()
                 owns_pending = True
-                if shutil.disk_usage(store.root).free < 1024 * MIB:
+                minimum = max(1024 * MIB, int(store.size(key) * 1.2) + 512 * MIB)
+                if shutil.disk_usage(store.root).free < minimum:
                     return
                 async with self.client.post("/slots/0?action=save",
                                             json={"filename": store.pending.name}, timeout=90) as r:
@@ -251,8 +388,15 @@ class Gateway:
             except asyncio.CancelledError:
                 await commit
                 raise
+            finally:
+                for evicted in store.last_evicted:
+                    self.saved.pop(evicted, None)
             if committed:
-                self.saved[key] = time.monotonic()
+                if key not in store.last_evicted:
+                    self.saved[key] = time.monotonic()
+                if key in self.warm:
+                    self.ram_sizes[key] = store.size(key) or self.ram_sizes[key]
+                    self.trim_ram()
                 self.cache_saves += 1
                 self.last_cache_event = "save_ok"
                 return True
@@ -278,38 +422,69 @@ class Gateway:
             raise web.HTTPForbidden()
         if route == "/dustflow/status":
             return await self.status()
+        if route != CHAT:
+            return await self.forward(request, None)
+        metrics = ChatMetrics(self.model)
+        try:
+            return await self.forward(request, metrics)
+        except (asyncio.CancelledError, ConnectionResetError):
+            metrics.fields["cancelled"] = True
+            raise
+        except web.HTTPBadRequest:
+            metrics.fields["cancelled"] = request.transport is None or request.transport.is_closing()
+            raise
+        finally:
+            metrics.finish()
+
+    async def forward(self, request, metrics):
+        route = request.path
+        read = request.method == "GET"
         body = await request.read()
-        data = chat_request(body) if route == CHAT else None
+        data = decode_chat(body) if metrics else None
+        if data and data.get("model") == self.model + "-compact":
+            # Native alias, same slot. Never export, restore or prime a summary.
+            metrics.fields["model"] = self.model + "-compact"
+            data = None
+        data = cacheable_chat(data)
         identity, eligible = candidate(self.version, data) if self.store is not None else (None, False)
         key = identity if eligible else None
         inference = not read and route not in ("/tokenize", "/detokenize", "/apply-template")
+        if metrics:
+            metrics.queued = time.monotonic()
         if not read:
             await self.ready.wait()
         async with (nullcontext() if read else self.lock):
+            if metrics:
+                metrics.fields["queue_ms"] = round((time.monotonic() - metrics.queued) * 1000)
             if self.closing:
                 raise web.HTTPServiceUnavailable(text="DustFlow stopping")
-            if inference:
-                if request.transport is None or request.transport.is_closing():
-                    raise web.HTTPBadRequest(text="Client disconnected")
-                if self.idle > 0 and time.monotonic() - self.last >= self.idle:
-                    self.warm.clear()
-                    self.cancel_pending()
-                    self.slot_used = False
-                if route == CHAT:
-                    await self.before_chat(identity, data)
-                else:
-                    self.cancel_pending()
+            completed = None
             try:
                 if inference:
+                    if request.transport is None or request.transport.is_closing():
+                        raise web.HTTPBadRequest(text="Client disconnected")
+                    if self.idle > 0 and time.monotonic() - self.last >= self.idle:
+                        self.reset_slot()
+                    snapshot = time.monotonic()
+                    if route == CHAT:
+                        await self.before_chat(identity, data)
+                    else:
+                        self.cancel_pending()
                     self.active_inference = True
-                if key and not self.warm.get(key) and await self.checkpoint(key, "restore"):
+                if (key and key != self.active_key and not self.warm.get(key)
+                        and await self.checkpoint(key, "restore")):
+                    self.active_key = key
                     self.slot_used = True
-                if route == CHAT and self.prefix_checkpoint and not self.slot_used:
+                if metrics:
+                    metrics.fields["snapshot_ms"] = round((time.monotonic() - snapshot) * 1000)
+                if data and self.prefix_checkpoint and not self.slot_used:
                     await self.prime_prefix(data)
                 if request.transport is None or request.transport.is_closing():
                     raise web.HTTPBadRequest(text="Client disconnected")
                 if inference:
                     self.slot_used = True
+                    # Once inference starts the previous slot can enter the backend LRU.
+                    self.active_key = None
                 async with self.client.request(
                     request.method, route, params=request.query, data=body or None,
                     headers={"Content-Type": request.headers.get("Content-Type", "application/json")},
@@ -319,24 +494,39 @@ class Gateway:
                         "Cache-Control": "no-store",
                         "X-DustFlow-Version": VERSION,
                     })
-                    await response.prepare(request)
-                    async for chunk in upstream.content.iter_any():
-                        await response.write(chunk)
-                    await response.write_eof()
-                    if upstream.status == 200 and not is_auxiliary_request(data):
-                        self.remember(identity, eligible)
-                    if key and upstream.status == 200:
-                        now = time.monotonic()
-                        self.saved = {k: t for k, t in self.saved.items() if now - t < SAVE_INTERVAL}
-                        if key not in self.saved and not self.closing:
-                            self.schedule(key)
-                        elif key not in self.saved:
+                    try:
+                        sse = "text/event-stream" in upstream.headers.get("Content-Type", "").lower()
+                        await response.prepare(request)
+                        async for chunk in upstream.content.iter_any():
+                            await response.write(chunk)
+                            if metrics:
+                                metrics.observe(chunk, sse)
+                        await response.write_eof()
+                    except (aiohttp.ClientConnectionResetError, ConnectionResetError):
+                        if metrics:
+                            metrics.fields["cancelled"] = True
+                        return response
+                if identity and upstream.status == 200 and not is_auxiliary_request(data):
+                    size = self.store.size(identity)
+                    if not size:
+                        # Allow for recurrent state plus roughly 16 KiB per input character.
+                        length = sum(map(message_length, data["messages"]))
+                        size = 256 * MIB + length * 16 * 1024
+                    self.remember(identity, eligible, size)
+                    if key and not self.recently_saved(key):
+                        if self.closing:
                             self.pending_key = key
-                    return response
+                        else:
+                            self.schedule(key)
+                    completed = identity
+                return response
             except aiohttp.ClientConnectorError:
                 raise web.HTTPServiceUnavailable(text="Model server not available")
             finally:
                 if inference:
+                    self.active_key = completed
+                    if completed is None:
+                        self.forget(identity)
                     self.active_inference = False
                     self.last = time.monotonic()
 
@@ -354,6 +544,9 @@ async def serve(port, cmd, idle, root=None, *, prefix_checkpoint="auto", disk=Tr
             backend = s.getsockname()[1]
         args = cmd.copy()
         args[args.index("--port")+1] = str(backend)
+        if "--alias" in args:
+            index = args.index("--alias") + 1
+            args[index] += "," + args[index] + "-compact"
         if store:
             args += ["--slot-save-path", str(store.root)]
         token = secrets.token_hex(32)
@@ -362,21 +555,25 @@ async def serve(port, cmd, idle, root=None, *, prefix_checkpoint="auto", disk=Tr
             timeout=aiohttp.ClientTimeout(total=None, sock_connect=5),
         ) as client:
             gateway = Gateway(client, store, version, idle, prefix_checkpoint, int(cmd[cmd.index("-c")+1]),
-                              model=cmd[cmd.index("--alias")+1] if "--alias" in cmd else "")
+                              model=cmd[cmd.index("--alias")+1] if "--alias" in cmd else "",
+                              cache_mib=int(cmd[cmd.index("--cache-ram")+1]) if "--cache-ram" in cmd else None)
             gateway.ready.clear()
             app = web.Application(client_max_size=64*MIB)
             app.router.add_route("*", "/{tail:.*}", gateway.handle)
-            runner = web.AppRunner(app, access_log=None, shutdown_timeout=5)
+            runner = web.AppRunner(app, access_log=None, shutdown_timeout=5, handler_cancellation=True)
             await runner.setup()
-            proc = log = None
+            proc = log = reader = None
             stopping = False
             try:
                 await web.TCPSite(runner, HOST, port).start()
                 event = win32event.CreateEvent(None, True, False, event_name(port))
                 log = rotate_log(log_dir, "backend").open("wb")
                 proc = subprocess.Popen(args, env={**os.environ, "LLAMA_API_KEY": token},
-                                        stdout=log, stderr=subprocess.STDOUT,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         creationflags=subprocess.CREATE_NO_WINDOW)
+                reader = threading.Thread(target=forward_log, daemon=True,
+                                          args=(proc.stdout, log, asyncio.get_running_loop(), gateway))
+                reader.start()
                 while proc.poll() is None:
                     if win32event.WaitForSingleObject(event, 0) == win32event.WAIT_OBJECT_0:
                         stopping = True
@@ -405,6 +602,10 @@ async def serve(port, cmd, idle, root=None, *, prefix_checkpoint="auto", disk=Tr
                                 proc.kill()
                                 proc.wait(timeout=5)
                     finally:
+                        if reader is not None and reader.ident is not None:
+                            reader.join()
+                        if proc is not None:
+                            proc.stdout.close()
                         if log is not None:
                             log.close()
                         if store:

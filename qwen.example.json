@@ -35,10 +35,26 @@
         "generationConfig": {
           "contextWindowSize": 98304,
           "samplingParams": {
-            "max_tokens": 8192
+            "max_tokens": 4096
+          }
+        }
+      },
+      {
+        "id": "qwen4-35b-compact",
+        "name": "DustFlow Qwen4 35B Compact",
+        "baseUrl": "http://127.0.0.1:1260/v1",
+        "envKey": "DUSTFLOW_LOCAL_KEY",
+        "generationConfig": {
+          "contextWindowSize": 98304,
+          "samplingParams": {
+            "max_tokens": 20000
           }
         }
       }
     ]
+  },
+  "compactionModel": "qwen4-35b-compact",
+  "tools": {
+    "truncateToolOutputThreshold": 12500
   }
 }
