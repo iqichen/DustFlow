@@ -165,6 +165,53 @@ class PrefixTests(IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(line)["primed_tokens"], 0)
         self.assertNotIn("private", line)
 
+    async def test_tool_metrics_are_window_totals_without_content(self):
+        with patch("builtins.print") as log:
+            await self.send()
+            self.payload["messages"].extend([
+                {"role": "tool", "content": "private"},
+                {"role": "assistant", "content": "excluded"},
+                {"role": "tool", "content": [{"type": "text", "text": "统计"},
+                                            {"type": "text", "text": "abc"}]},
+            ])
+            await self.send()
+            self.payload.update(model="sample-compact")
+            await self.send()
+        empty, window, compact = [json.loads(c.args[0]) for c in log.call_args_list]
+        keys = ("tool_messages", "tool_chars", "largest_tool_chars")
+        self.assertEqual([empty[k] for k in keys], [0, 0, 0])
+        self.assertEqual([window[k] for k in keys], [2, 12, 7])
+        self.assertNotIn("private", str(window))
+        self.assertTrue(all(k not in compact for k in keys))
+
+    async def test_qwen_compact_disables_inherited_effort_only(self):
+        self.g.model = "qwen4-35b"
+        self.payload.update(model="qwen4-35b-compact", max_tokens=20000,
+                            chat_template_kwargs={"enable_thinking": False, "other": 7})
+        with patch("builtins.print") as log:
+            async with self.client.post(CHAT, json=self.payload) as r:
+                self.assertEqual(await r.json(), {"ok": True})
+        expected = {**self.payload, "chat_template_kwargs": {
+            **self.payload["chat_template_kwargs"], "reasoning_effort": "off"}}
+        self.assertEqual(self.paths, [(CHAT, expected)])
+        self.assertEqual(json.loads(log.call_args.args[0])["http_status"], 200)
+
+    async def test_explicit_effort_and_non_compact_chats_pass_through(self):
+        self.g.model = "qwen4-35b"
+        self.g.prefix_checkpoint = 0
+        for overrides in ({"reasoning_effort": "low"},
+                          {"chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"}},
+                          {"chat_template_kwargs": {"enable_thinking": True}},
+                          {"chat_template_kwargs": None},
+                          {"model": "qwen4-35b", "reasoning_effort": "high"},
+                          {"model": "qwen4-35b"}):
+            self.payload = {"model": "qwen4-35b-compact", "messages": self.payload["messages"],
+                            "chat_template_kwargs": {"enable_thinking": False}, **overrides}
+            await self.send()
+        self.g.model = "other"
+        self.payload["model"] = "other-compact"
+        await self.send()
+
     async def test_partial_sse_reaches_client_before_event_completes(self):
         self.g.prefix_checkpoint = 0
         self.resume = asyncio.Event()
@@ -219,6 +266,21 @@ class PrefixTests(IsolatedAsyncioTestCase):
         self.assertIsNotNone(fields["ttft_ms"])
         self.assertFalse(fields["cancelled"])
 
+    def test_first_text_excludes_reasoning_and_tools(self):
+        stats = ChatMetrics("sample")
+        with patch.object(stats, "elapsed", return_value=10) as clock:
+            for delta in ({"reasoning_content": "private"}, {"tool_calls": [{}]}, {"content": "  "}):
+                stats.event(json.dumps({"choices": [{"delta": delta}]}))
+            self.assertEqual(stats.fields["ttft_ms"], 10)
+            self.assertIsNone(stats.fields["first_text_ms"])
+            clock.return_value = 2500
+            for chunk in (b'data: {"choices":[{"delta":{"con', b'tent":"answer"}}]}\n\n'):
+                stats.observe(chunk, True)
+            clock.return_value = 3100
+            stats.observe(b'data: {"choices":[{"delta":{"content":"more"}}]}\n\n', True)
+        self.assertEqual(stats.fields["first_text_ms"], 2500)
+        self.assertNotIn("answer", str(stats.fields))
+
     def test_metrics_nonstream_and_invalid_data(self):
         stats = ChatMetrics("sample")
         stats.observe(b'data: broken\n', True)
@@ -230,6 +292,7 @@ class PrefixTests(IsolatedAsyncioTestCase):
         self.assertNotIn("secret", line)
         self.assertEqual(json.loads(line)["finish_reason"], "stop")
         self.assertEqual(json.loads(line)["completion_tokens"], 3)
+        self.assertIsNotNone(json.loads(line)["first_text_ms"])
 
     async def test_disconnect_closes_upstream_and_clears_slot(self):
         async def chunks():

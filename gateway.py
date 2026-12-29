@@ -86,7 +86,8 @@ class ChatMetrics:
         self.fields = dict(request_id=secrets.token_hex(8), model=model, queue_ms=None,
                            started_at_ms=time.time_ns() // 1_000_000, max_tokens=None,
                            prime_ms=0, primed_tokens=0,
-                           snapshot_ms=0, ttft_ms=None, prompt_tokens=None, cached_tokens=None,
+                           snapshot_ms=0, ttft_ms=None, first_text_ms=None,
+                           prompt_tokens=None, cached_tokens=None,
                            completion_tokens=None, finish_reason=None, cancelled=False)
 
     def elapsed(self):
@@ -117,6 +118,11 @@ class ChatMetrics:
             if (self.fields["ttft_ms"] is None and isinstance(delta, dict)
                     and any(delta.get(k) for k in ("content", "reasoning_content", "tool_calls"))):
                 self.fields["ttft_ms"] = self.elapsed()
+            # A tool call or reasoning delta can precede user-facing text by minutes.
+            if self.fields["first_text_ms"] is None and isinstance(delta, dict):
+                content = delta.get("content")
+                if isinstance(content, str) and content.strip():
+                    self.fields["first_text_ms"] = self.elapsed()
             reason = choice.get("finish_reason")
             if reason in ("stop", "length", "tool_calls", "function_call", "content_filter"):
                 self.fields["finish_reason"] = reason
@@ -159,6 +165,7 @@ class Gateway:
         self.lock = asyncio.Lock()
         # The slot can serve new requests while the exported file is committed.
         self.stage_free = asyncio.Event()
+        self.committing_key = None
         self.stage_free.set()
         self.last = 0
         self.warm = {}
@@ -354,7 +361,8 @@ class Gateway:
         owns_pending = False
         try:
             if action == "restore":
-                if not store.exists(key):
+                # First save may still be in pending.slot before its atomic rename.
+                if key != self.committing_key and not store.exists(key):
                     return
                 if not self.stage_free.is_set():
                     await self.stage_free.wait()
@@ -380,6 +388,7 @@ class Gateway:
                                             json={"filename": store.pending.name}, timeout=90) as r:
                     r.raise_for_status()
                     await r.read()
+                self.committing_key = key
                 self.stage_free.clear()
                 if exported is not None:
                     exported.set()
@@ -412,6 +421,7 @@ class Gateway:
                 except OSError as exc:
                     print(f"DustFlow cache: temporary file cleanup failed ({exc})", flush=True)
                 finally:
+                    self.committing_key = None
                     self.stage_free.set()
             if exported is not None:
                 exported.set()
@@ -453,8 +463,21 @@ class Gateway:
         if data and data.get("model") == self.model + "-compact":
             # Native alias, same slot. Never export, restore or prime a summary.
             metrics.fields["model"] = self.model + "-compact"
+            # Qwen Desktop disables thinking for summaries. Swift's template
+            # rejects that flag together with the server's inherited high effort.
+            template = data.get("chat_template_kwargs")
+            if (self.model == "qwen4-35b" and isinstance(template, dict)
+                    and template.get("enable_thinking") is False
+                    and "reasoning_effort" not in data and "reasoning_effort" not in template):
+                template["reasoning_effort"] = "off"
+                body = json.dumps(data, separators=(",", ":")).encode()
             data = None
         data = cacheable_chat(data)
+        if data and metrics:
+            # Whole input window, including prior rounds. Never log tool text or names.
+            sizes = [message_length(m) for m in data["messages"] if m.get("role") == "tool"]
+            metrics.fields.update(tool_messages=len(sizes), tool_chars=sum(sizes),
+                                  largest_tool_chars=max(sizes, default=0))
         identity, eligible = candidate(self.version, data) if self.store is not None else (None, False)
         key = identity if eligible else None
         inference = not read and route not in ("/tokenize", "/detokenize", "/apply-template")
@@ -468,6 +491,7 @@ class Gateway:
             if self.closing:
                 raise web.HTTPServiceUnavailable(text="DustFlow stopping")
             completed = None
+            response = None
             try:
                 if inference:
                     if request.transport is None or request.transport.is_closing():
@@ -502,6 +526,8 @@ class Gateway:
                     request.method, route, params=request.query, data=body or None,
                     headers={"Content-Type": request.headers.get("Content-Type", "application/json")},
                 ) as upstream:
+                    if metrics:
+                        metrics.fields["http_status"] = upstream.status
                     response = web.StreamResponse(status=upstream.status, headers={
                         "Content-Type": upstream.headers.get("Content-Type", "application/json"),
                         "Cache-Control": "no-store",
@@ -535,6 +561,17 @@ class Gateway:
                 return response
             except aiohttp.ClientConnectorError:
                 raise web.HTTPServiceUnavailable(text="Model server not available")
+            except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError) as exc:
+                if metrics:
+                    metrics.fields["backend_disconnected"] = True
+                if response is None or not response.prepared:
+                    raise web.HTTPBadGateway(text="Model server disconnected") from exc
+                # Headers already reached the client. A normal EOF would falsely
+                # certify this truncated stream as a complete response.
+                response.force_close()
+                if request.transport is not None:
+                    request.transport.close()
+                return response
             finally:
                 if inference:
                     self.active_key = completed
