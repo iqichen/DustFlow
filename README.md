@@ -1,5 +1,7 @@
 # DustFlow
 
+**当前版本：v1.5.1**
+
 通过 Qwen Code Desktop 使用本机 Windows 上的 Qwen 模型。实测设备为 RTX 5070 Ti Laptop 12 GB、32 GB 内存，16 GB 设备尚未验证。显存预留、CPU 线程和功耗策略以本机部署为准。
 
 Qwen Code Desktop → DustFlow（仅本机）→ llama.cpp。客户端和模型负责工具、思考和任务结束判断。DustFlow 转发请求和流式输出，管理启动、单槽排队、缓存复用和空闲卸载。默认 35B 示例使用 96K 上下文、Q8 KV、MTP 2 和高思考档。DustFlow 不改写提示词，不裁剪聊天记录。客户端仍可能在长会话中自行压缩。
